@@ -70,6 +70,8 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+] | Complete the word from words in the file (again for the next) |
 | Ctrl+J | Justify the paragraph |
 | Ctrl+Bksp / Ctrl+Del | Delete a word back / forward |
+| Alt+K / Alt+T | Cut to the end of the line / of the file |
+| Alt+V | Insert a character by its code (`e9`, `U+00B0`) |
 | Insert (Shift+Enter) | Overwrite mode |
 
 | Search | |
@@ -100,6 +102,10 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 In prompts, Up and Down step through the history, Tab completes a path, and
 `//` starts the path again at `/`. The system menu has Save, Save all and
 quit, and Quit without saving.
+
+Keys can be rebound in `/data/net.picodeck.editor/keys.txt`, one per line:
+`bind C-q quit` or `unbind C-w` (the command names are in `editor.lua`'s
+`cmd(...)` calls).
 
 Settings, recent files and prompt history are kept in
 `/data/net.picodeck.editor/state.txt`, and the clipboard in `clipboard.txt`

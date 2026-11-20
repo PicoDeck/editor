@@ -877,8 +877,9 @@ local function indent_lines(ed, dir)
     end)
 end
 cmd("indent", "Indent lines", function(ed) indent_lines(ed, 1) end)
+bind("indent", "A-}")
 cmd("unindent", "Unindent lines", function(ed) indent_lines(ed, -1) end)
-bind("unindent", "C-tab", "A-tab")
+bind("unindent", "C-tab", "A-tab", "A-{")
 
 cmd("backspace", "Delete back", function(ed)
     if not ed:can_edit() then return end
@@ -973,15 +974,45 @@ cmd("delete_word_right", "Delete word forward", function(ed)
 end)
 bind("delete_word_right", "C-del", "A-del")
 
-cmd("delete_to_end", "Delete to end of line", function(ed)
+cmd("delete_to_end", "Cut to end of line", function(ed)
     if not ed:can_edit() then return end
     local d = ed.doc
+    local text = ""
     ed:change("edit", function()
         local len = #d.buf:line(d.cy)
-        if d.cx <= len then d.buf:delete(d.cy, d.cx, d.cy, len + 1)
-        elseif d.cy < d.buf:count() then d.buf:delete(d.cy, d.cx, d.cy + 1, 1) end
+        if d.cx <= len then text = d.buf:delete(d.cy, d.cx, d.cy, len + 1)
+        elseif d.cy < d.buf:count() then text = d.buf:delete(d.cy, d.cx, d.cy + 1, 1) end
     end)
+    if text ~= "" then ed:set_clip(text, false) end
 end)
+bind("delete_to_end", "A-k")
+
+cmd("cut_to_eof", "Cut to end of file", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local n = d.buf:count()
+    local text = ""
+    ed:change("edit", function()
+        text = d.buf:delete(d.cy, d.cx, n, #d.buf:line(n) + 1)
+    end)
+    if text ~= "" then ed:set_clip(text, false); ed:message("Cut to the end: " .. #text .. " bytes") end
+end)
+bind("cut_to_eof", "A-t")
+
+-- A character by its Unicode code point (hex), as UTF-8.
+cmd("insert_code", "Insert character by code...", function(ed)
+    if not ed:can_edit() then return end
+    local t = ed.host.prompt("Character code (hex, e.g. e9 or U+00B0):", "", {})
+    if not t or t == "" then return end
+    local hex = t:match("^%s*[Uu]%+(%x+)%s*$") or t:match("^%s*0[xX](%x+)%s*$") or t:match("^%s*(%x+)%s*$")
+    local cp = hex and tonumber(hex, 16)
+    if not cp or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+        ed:error("Not a character code: " .. t)
+        return
+    end
+    ed:insert_text(utf8.char(cp))
+end)
+bind("insert_code", "A-v")
 
 cmd("overwrite", "Insert / overwrite mode", function(ed)
     ed.overwrite = not ed.overwrite
@@ -2408,6 +2439,25 @@ function Editor:open_recovery(item)
     return d
 end
 
+cmd("write_selection", "Write selection to a file...", function(ed)
+    local text = ed:selected_text()
+    if not text then ed:message("Select some text first (Ctrl+Space, then move)"); return end
+    local answer = ed.host.prompt("Write selection to:", ed:base_dir() .. "/", {
+        history = ed.hist.path, complete = "path" })
+    if not answer then return end
+    local p = ed:resolve(answer)
+    if not p or fileio.basename(p) == "" then ed:error("No file name given"); return end
+    local fs = fileio.fs
+    if fs.exists(p) then
+        local a = ed.host.ask(fileio.basename(p) .. " exists. Replace it?", { { "y", "Yes" }, { "n", "No" } })
+        if a ~= "y" then return end
+    end
+    local lines = Buffer.split_lines(text)
+    local okw, err = fileio.save(p, lines, { trailing_nl = text:sub(-1) ~= "\n" })
+    if okw then ed:message("Wrote " .. #text .. " bytes to " .. fileio.basename(p))
+    else ed:error("Write failed: " .. tostring(err)) end
+end, { ro = true })
+
 cmd("save", "Save", function(ed) ed:save_doc(ed.doc, false) end, { ro = true })
 cmd("save_as", "Save as...", function(ed) ed:save_doc(ed.doc, true) end, { ro = true })
 cmd("open", "Open file...", function(ed)
@@ -2637,13 +2687,13 @@ end, { ro = true, hidden = true })
 bind("escape", "esc")
 
 local SECTIONS = {
-    { "File", { "save", "save_as", "open", "open_path", "switch", "new",
+    { "File", { "save", "save_as", "write_selection", "open", "open_path", "switch", "new",
         "next_file", "prev_file", "close", "revert", "insert_file", "info", "quit" } },
     { "Edit", { "undo", "redo", "cut", "copy", "paste", "mark", "select_all",
         "select_line", "duplicate", "move_up", "move_down", "comment",
         "indent", "unindent", "delete_word_left", "delete_word_right",
-        "delete_to_end", "join", "justify", "upper", "lower", "sort", "trim",
-        "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "overwrite",
+        "delete_to_end", "cut_to_eof", "join", "justify", "upper", "lower", "sort", "trim",
+        "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "insert_code", "overwrite",
         "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
         "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
@@ -2781,6 +2831,29 @@ function Editor:type(text)
     for ch in text:gmatch(".") do
         if ch == "\n" then self:key("enter") else self:key("char", ch) end
     end
+end
+
+-- User key bindings: lines "bind <key> <command>" (or "unbind <key>"),
+-- e.g. "bind C-x quit". Returns the lines it could not use.
+function Editor.load_keys(text)
+    local bad = {}
+    for line in (text or ""):gmatch("[^\n]+") do
+        local l = line:gsub("#.*$", ""):match("^%s*(.-)%s*$")
+        if l ~= "" then
+            local key, id = l:match("^bind%s+(%S+)%s+(%S+)$")
+            local un = l:match("^unbind%s+(%S+)$")
+            if key and CMDS[id] then
+                KEYMAP[key] = id
+                local keys = CMDS[id].keys
+                table.insert(keys, 1, key)
+            elseif un then
+                KEYMAP[un] = nil
+            else
+                bad[#bad + 1] = line
+            end
+        end
+    end
+    return bad
 end
 
 -- ── Syntax state cache ───────────────────────────────────────────────────────

@@ -917,6 +917,11 @@ local function main()
     end
     load_clip()
     apply_font()
+    local keys_text = read_file(fs.appPath("keys.txt"))
+    if keys_text then
+        local bad = Editor.load_keys(keys_text)
+        if #bad > 0 then ed:error("keys.txt: cannot use: " .. bad[1]) end
+    end
 
     sys.addMenuItem("Save", function() pending = "save" end)
     sys.addMenuItem("Save all and quit", function() pending = "save_quit" end)

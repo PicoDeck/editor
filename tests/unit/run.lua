@@ -848,6 +848,36 @@ test("find in files lists matches and opens one at its line", function()
     eq(ed:selected_text(), "x")
 end)
 
+test("cut to end of line and file; insert by code", function()
+    local ed = make("abc\ndef\nghi\n", { prompt = { "U+00E9" } })
+    ed.doc.cx = 2
+    ed:key("A-k")
+    lines(buf_lines(ed), { "a", "def", "ghi" })
+    eq(ed.clip.text, "bc")
+    ed.doc.cy, ed.doc.cx = 2, 2
+    ed:key("A-t")
+    lines(buf_lines(ed), { "a", "d" })
+    eq(ed.clip.text, "ef\nghi")
+    ed:key("A-v")
+    eq(ed.doc.buf:line(2), "d\195\169")
+end)
+
+test("write the selection to a file", function()
+    local ed, fs = make("one\ntwo\nthree\n", { prompt = { "part.txt" } })
+    ed:key("C-space"); ed:key("down"); ed:key("down")
+    ed:run("write_selection")
+    eq(fs.files["/t/part.txt"], "one\ntwo\n")
+end)
+
+test("user key bindings", function()
+    local bad = Editor.load_keys("# mine\nbind C-q quit\nunbind C-z\nbind C-x nonsense\n")
+    eq(#bad, 1)
+    eq(Editor.KEYMAP["C-q"], "quit")
+    eq(Editor.KEYMAP["C-z"], nil)
+    Editor.KEYMAP["C-q"] = "close"; Editor.KEYMAP["C-z"] = "undo"
+    table.remove(Editor.CMDS.quit.keys, 1)
+end)
+
 test("goto percent", function()
     local ed = make(string.rep("l\n", 100), { prompt = { "50%" } })
     ed:key("C-l")
