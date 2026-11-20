@@ -188,6 +188,35 @@ local TIMING = fs.exists(fs.appPath("timing.on"))
 local t_keys = 0
 local tstat = { n = 0, keys = 0, doc = 0, rest = 0, max = 0, last_key = 0 }
 
+-- While the keys are idle, the pages above and below the screen are
+-- rendered into the view's caches a few rows at a time, so Page Up/Down
+-- (and scrolling onto them) mostly finds them ready.
+local warm = nil
+local WARM_ROWS = 6
+local function warm_step()
+    local d = ed.doc
+    if not d then return false end
+    local sig = doc_sig()
+    if not warm or warm.sig ~= sig then
+        local rows, _, w = ed:geometry()
+        local by, bseg = ed:step_rows(d.top_y, d.top_seg, rows, w)
+        local ay, aseg = ed:step_rows(d.top_y, d.top_seg, -rows, w)
+        warm = { sig = sig, jobs = {} }
+        if by ~= d.top_y or bseg ~= d.top_seg then
+            warm.jobs[#warm.jobs + 1] = { y = by, seg = bseg, left = rows }
+        end
+        if ay ~= d.top_y or aseg ~= d.top_seg then
+            warm.jobs[#warm.jobs + 1] = { y = ay, seg = aseg, left = rows }
+        end
+    end
+    local job = warm.jobs[1]
+    if not job then return false end
+    local ny, nseg = View.warm(ed, job.y, job.seg, WARM_ROWS)
+    job.left = job.left - WARM_ROWS
+    if not ny or job.left <= 0 then table.remove(warm.jobs, 1) else job.y, job.seg = ny, nseg end
+    return true
+end
+
 local function draw_editor()
     local t0 = TIMING and sys.getTimeUs()
     draw_header()
@@ -251,11 +280,12 @@ local function translate(ev)
         local name = KEYS[key]
         if not name then return nil end
         if ev["repeat"] and NO_REPEAT[name] then return nil end
+        local base = name
         local shifted = SHIFT_CODE[name]
         if shift and SHIFTED[name] then name = SHIFTED[name]; shifted = true end
         local prefix = (ctrl and "C-" or "") .. (alt and "A-" or "")
         if shift and not shifted then prefix = prefix .. "S-" end
-        return prefix .. name
+        return prefix .. name, nil, base
     elseif ev.type == "char" then
         if key < 0x20 or key > 0x7E then return nil end
         if ctrl or alt then
@@ -271,14 +301,41 @@ local function translate(ev)
 end
 
 -- Read the keys that arrived. Returns a list of {name, ch}.
+-- A held arrow, Backspace or Del repeats here, faster than the keyboard's
+-- own 10 a second: after REPEAT_DELAY, every REPEAT_RATE ms while the key
+-- is down. The keyboard's repeats of that key (fresh presses with no
+-- release between) are dropped.
+local REPEAT_DELAY, REPEAT_RATE = 350, 45
+local REPEATS = { up = true, down = true, left = true, right = true, bksp = true, del = true }
+local held = nil   -- { key = keycode, name = key name, next = ms }
+
 local function read_keys()
     input.update()
     local out = {}
     while true do
         local ev = input.pollEvent()
         if not ev then break end
-        local name, ch = translate(ev)
-        if name then out[#out + 1] = { name, ch } end
+        if ev.type == "up" then
+            if held and ev.key == held.key then held = nil end
+        else
+            local name, ch, base = translate(ev)
+            if name and ev.type == "down" and REPEATS[base] then
+                if held and held.key == ev.key then
+                    name = nil
+                else
+                    held = { key = ev.key, name = name, next = now() + REPEAT_DELAY }
+                end
+            end
+            if name then out[#out + 1] = { name, ch } end
+        end
+    end
+    if held then
+        if not input.isKeyDown(held.key) then
+            held = nil
+        elseif now() >= held.next then
+            out[#out + 1] = { held.name }
+            held.next = now() + REPEAT_RATE
+        end
     end
     return out
 end
@@ -905,7 +962,7 @@ local function main()
             draw_editor()
             last_draw = t
             drawn_msg = (ed.msg and t - ed.msg_time < MSG_MS) and ed.msg_time or nil
-        else
+        elseif t - last_key < 150 or not warm_step() then
             sys.sleep(16)
         end
     end

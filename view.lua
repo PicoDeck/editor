@@ -324,7 +324,8 @@ local prev = {}
 -- render(ed) -> rows (strings), cursor column, cursor row (0-based; nil
 -- when the cursor is off screen), changed (changed[r] false when row r is
 -- the same string as last frame)
-function View.render(ed)
+function View.render(ed, opts)
+    local dry = opts and opts.dry
     local d = ed.doc
     local buf = d.buf
     local theme = View.theme
@@ -367,9 +368,14 @@ function View.render(ed)
     local blank_row = gutter > 0 and (blank_gutter .. View.RESET) or ""
     local n = buf:count()
     local y, seg = d.top_y, d.top_seg
+    if dry then
+        y, seg = opts.top_y, opts.top_seg or 1
+        rows_n = opts.count or rows_n
+    end
     for r = 1, rows_n do
-        local p = prev[r]
+        local p = not dry and prev[r] or nil
         if y > n then
+            if dry then return nil end
             out[r] = blank_row
             changed[r] = not (p and p.str == blank_row)
             prev[r] = { str = blank_row }
@@ -474,8 +480,10 @@ function View.render(ed)
                     row_cache_n = row_cache_n + 1
                 end
                 changed[r] = not (p and p.str == str)
-                prev[r] = { line = line, c0 = c0, c1 = c1, hl = hl, glab = glab, state = state,
-                            okey = okey, style = style, str = str }
+                if not dry then
+                    prev[r] = { line = line, c0 = c0, c1 = c1, hl = hl, glab = glab, state = state,
+                                okey = okey, style = style, str = str }
+                end
             end
             out[r] = str
             if on_cursor and seg == cseg then
@@ -485,7 +493,15 @@ function View.render(ed)
             if wrap and seg < nsegs then seg = seg + 1 else y = y + 1; seg = 1 end
         end
     end
+    if dry then return y, seg end
     return out, cur_col, cur_row, changed
+end
+
+-- Render rows into the caches without showing them, so paging there is
+-- quick: count rows from (top_y, top_seg). Returns the anchor after them,
+-- or nil at the end of the file.
+function View.warm(ed, top_y, top_seg, count)
+    return View.render(ed, { dry = true, top_y = top_y, top_seg = top_seg, count = count })
 end
 
 -- Forget the previous frame (the terminal was overwritten).

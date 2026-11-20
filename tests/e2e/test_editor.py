@@ -219,3 +219,24 @@ def test_unsaved_work_survives_an_exit_from_the_system_menu(simulator):
     _key(simulator, "enter")
     assert _rows(simulator)[0] == "precious"
     _quit(simulator)
+
+
+def test_a_held_arrow_repeats(simulator):
+    stage(simulator)
+    path = _card(simulator, DATA + "/many.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"line {i}\n" for i in range(1, 80)))
+    simulator.launch_app(APP)
+    time.sleep(0.8)
+    _key(simulator, "enter")
+    time.sleep(0.4)
+    simulator.call("inject_button", {"button": "down", "action": "press"})
+    time.sleep(1.2)
+    simulator.call("inject_button", {"button": "down", "action": "release"})
+    time.sleep(0.2)
+    moved = simulator.get_terminal_buffer()["cursor_y"]
+    # one press, then a repeat every 45 ms after 350 ms: well past 5 lines
+    assert 8 <= moved <= 22, moved
+    time.sleep(0.5)
+    assert simulator.get_terminal_buffer()["cursor_y"] == moved   # it stops
+    _quit(simulator)

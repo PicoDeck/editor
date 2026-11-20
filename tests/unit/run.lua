@@ -591,6 +591,20 @@ test("view: a selected line end shows one cell", function()
     eq(View.strip(View.render(ed)[1]), "ab ")
 end)
 
+test("view: warming the next page leaves the shown rows alone", function()
+    local parts = {}
+    for i = 1, 80 do parts[i] = "local x" .. i .. " = " .. i end
+    local ed = make(table.concat(parts, "\n"))
+    ed.doc.lang = syntax.get("lua"); ed.doc.lang_key = "lua"
+    local before = View.text(ed)
+    local y, seg = View.warm(ed, 24, 1, 23)
+    eq(y, 47)
+    eq(View.warm(ed, 70, 1, 23), nil)
+    local _, _, _, changed = View.render(ed)
+    for r = 1, 23 do ok(not changed[r], "row " .. r .. " changed") end
+    lines(View.text(ed), before)
+end)
+
 test("syntax: lua tokens and block comment state", function()
     local lang = syntax.get("lua")
     local spans = {}
