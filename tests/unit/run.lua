@@ -536,6 +536,15 @@ test("no wrap: scrolls horizontally", function()
     ok(cx < 53)
 end)
 
+test("no wrap: lines past the edges are marked", function()
+    local ed = make(string.rep("x", 60) .. "\nshort\n")
+    eq(View.text(ed)[1], string.rep("x", 52) .. ">")
+    ed:key("end")
+    local t = View.text(ed)
+    eq(t[1]:sub(1, 1), "<")
+    eq(t[1]:sub(-1), "x")
+end)
+
 test("wrap: up/down move by screen rows", function()
     local ed = make(string.rep("abcd ", 30) .. "\nend\n")
     ed.settings.wrap = true

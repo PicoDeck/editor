@@ -294,6 +294,14 @@ local function build_row(li, c0, c1, base_bg, w, st, gutter_str, ov)
             paint(runs, ov[i], ov[i + 1], nil, ov[i + 2])
         end
     end
+    -- no wrap: a line that goes on past either edge says so
+    if li.more_left or li.more_right then
+        local t = {}
+        for i = 1, #seg do t[i] = seg:sub(i, i) end
+        if li.more_left and #t > 0 then t[1] = "<"; paint(runs, c0, c0 + 1, theme.dim, nil) end
+        if li.more_right and #t > 0 then t[#t] = ">"; paint(runs, c1 - 1, c1, theme.dim, nil) end
+        seg = table.concat(t)
+    end
     local parts = { gutter_str }
     local pf, pb
     for i = 1, #runs do
@@ -355,7 +363,7 @@ function View.render(ed, opts)
         if key ~= span_cache_key then span_cache, span_cache_n, span_cache_key = {}, 0, key end
     end
     local style = (use_syntax and d.lang_key or "-") .. tabw .. (st.whitespace and "w" or "") ..
-        gutter .. ":" .. w
+        (wrap and "W" or "") .. gutter .. ":" .. w
     if style ~= row_cache_style or row_cache_n > 500 then
         row_cache, row_cache_n, row_cache_style = {}, 0, style
     end
@@ -472,7 +480,9 @@ function View.render(ed, opts)
                             gutter_str = blank_gutter
                         end
                     end
-                    local li = { line = line, info = info, sel_nl = sel_nl }
+                    local li = { line = line, info = info, sel_nl = sel_nl,
+                                 more_left = not wrap and c0 > 0 and c1 > c0,
+                                 more_right = not wrap and info.n > c1 }
                     if use_syntax then li.spans = cell_spans(d.lang, line, state, tabw) end
                     str = build_row(li, c0, c1, hl and theme.line_bg or theme.bg, w, st, gutter_str, ov)
                     if not by_line then by_line = {}; row_cache[line] = by_line end
