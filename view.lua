@@ -19,6 +19,7 @@ View.theme = {
     gutter_fg = rgb(96, 96, 112),
     gutter_bg = rgb(14, 14, 22),
     gutter_cur= rgb(232, 200, 96),
+    mark      = rgb(255, 120, 200),
     dim       = rgb(96, 96, 110),
     ws        = rgb(64, 64, 84),
     kw  = rgb(120, 168, 255),
@@ -399,7 +400,11 @@ function View.render(ed)
             local hl = on_cursor and st.hl_line or false
             local state = use_syntax and ed:syn_state(y) or ""
             local glab = 0
-            if gutter > 0 and seg == 1 then glab = on_cursor and -y or y end
+            local marked = buf.marks and #buf.marks > 0 and buf:is_marked(y)
+            if gutter > 0 and seg == 1 then
+                glab = on_cursor and -y or y
+                if marked then glab = glab + 0.5 end
+            end
             -- overlays on this row: { first, end, bg, ... } and their key
             local ov, okey = nil, ""
             local starts = info.starts
@@ -449,10 +454,14 @@ function View.render(ed)
                 if not str then
                     local gutter_str = ""
                     if gutter > 0 then
-                        if seg == 1 then
+                        if seg == 1 and gutter == 1 then
+                            gutter_str = marked and (fgc(theme.mark) .. gbg .. "*") or blank_gutter
+                        elseif seg == 1 then
                             local label = tostring(y)
-                            gutter_str = (on_cursor and gcur or gfg) .. gbg ..
-                                string.rep(" ", gutter - 1 - #label) .. label .. " "
+                            local gf = on_cursor and gcur or gfg
+                            if marked then gf = fgc(theme.mark) end
+                            gutter_str = gf .. gbg ..
+                                string.rep(" ", gutter - 1 - #label) .. label .. (marked and "*" or " ")
                         else
                             gutter_str = blank_gutter
                         end

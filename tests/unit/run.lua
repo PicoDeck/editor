@@ -359,9 +359,9 @@ end)
 test("matching bracket", function()
     local ed = make("f(a, {b}\n)\n")
     ed.doc.cx = 2
-    ed:key("C-]")
+    ed:key("A-]")
     eq(ed.doc.cy, 2); eq(ed.doc.cx, 1)
-    ed:key("C-]")
+    ed:key("A-]")
     eq(ed.doc.cy, 1); eq(ed.doc.cx, 2)
 end)
 
@@ -629,6 +629,78 @@ test("palette runs a command", function()
     end } })
     ed:key("f1")
     eq(ed.settings.wrap, true)
+end)
+
+test("word completion, nearest first, cycling", function()
+    local ed = make("alpha alphabet\nalpine\n\n")
+    ed.doc.cy, ed.doc.cx = 3, 1
+    ed:type("al")
+    ed:key("C-]")
+    eq(ed.doc.buf:line(3), "alpine")
+    ed:key("C-]")
+    eq(ed.doc.buf:line(3), "alpha")
+    ed:key("C-]")
+    eq(ed.doc.buf:line(3), "alphabet")
+    ed:key("C-z")
+    eq(ed.doc.buf:line(3), "al")
+end)
+
+test("incremental find moves as you type; Esc goes back", function()
+    local ed
+    ed = make("one two\nthree two\n", { prompt = {
+        function(label, default, opts)
+            opts.on_change("t")
+            eq(ed.doc.my, 1); eq(ed.doc.mx, 5)
+            opts.on_change("th")
+            eq(ed.doc.cy, 2); eq(ed.doc.mx, 1)
+            opts.on_change("thx")
+            ok(not ed:selection())
+            return nil
+        end,
+        function(label, default, opts)
+            opts.on_change("thr")
+            return "thr"
+        end } })
+    ed:key("C-f")
+    eq(ed.doc.cy, 1); eq(ed.doc.cx, 1)
+    ok(not ed:selection())
+    ed:key("C-f")
+    eq(ed.doc.cy, 2); eq(ed.doc.mx, 1); eq(ed.doc.cx, 4)
+    eq(ed.search.text, "thr")
+end)
+
+test("bookmarks move with the text and jump", function()
+    local ed = make("a\nb\nc\nd\n")
+    ed.doc.cy = 3
+    ed:key("A-insert")
+    ok(ed.doc.buf:is_marked(3))
+    ed.doc.cy, ed.doc.cx = 1, 1
+    ed:key("enter")                  -- a line above: the mark moves down
+    ok(ed.doc.buf:is_marked(4))
+    ed.doc.cy, ed.doc.cx = 1, 1
+    ed:key("A-pgdn")
+    eq(ed.doc.cy, 4)
+    local _, gutter = ed:geometry()
+    eq(gutter, 1)
+    eq(View.text(ed)[4], "*c")
+end)
+
+test("macro: record keys, play them as one undo", function()
+    local ed = make("x\ny\nz\n")
+    ed:key("f8")
+    ed:key("home"); ed:type("- "); ed:key("down")
+    ed:key("f8")
+    eq(#ed.macro, 4)
+    ed:key("f9"); ed:key("f9")
+    lines(buf_lines(ed), { "- x", "- y", "- z" })
+    ed:key("C-z")
+    lines(buf_lines(ed), { "- x", "- y", "z" })
+end)
+
+test("goto percent", function()
+    local ed = make(string.rep("l\n", 100), { prompt = { "50%" } })
+    ed:key("C-l")
+    eq(ed.doc.cy, 50)
 end)
 
 test("help lists every command once, in its section", function()

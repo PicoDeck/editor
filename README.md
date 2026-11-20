@@ -17,6 +17,8 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
   INI/TOML/YAML, Markdown, HTML/XML, CSS and diffs
 - Auto-indent, smart Home, a closing brace that dedents, comment toggling,
   justify, move or duplicate lines, sort, change case and trim whitespace
+- Word completion from the file's own words, bookmarks, and keyboard
+  macros (record, then replay as one undoable step)
 - Word wrap, line numbers, whitespace display and a current-line highlight
 - Tabs and UTF-8 shown properly and saved back unchanged; CRLF files stay
   CRLF
@@ -56,17 +58,20 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Alt+Up / Alt+Down | Move lines up / down |
 | Tab / Ctrl+Tab | Indent / unindent (the selected lines) |
 | Ctrl+/ | Comment or uncomment lines |
+| Ctrl+] | Complete the word from words in the file (again for the next) |
 | Ctrl+J | Justify the paragraph |
 | Ctrl+Bksp / Ctrl+Del | Delete a word back / forward |
 | Insert (Shift+Enter) | Overwrite mode |
 
 | Search | |
 |---|---|
-| Ctrl+F, Ctrl+W | Find. In the prompt: Ctrl+E case, Ctrl+R Lua pattern, Ctrl+T whole word |
+| Ctrl+F, Ctrl+W | Find, moving to the first match as you type. In the prompt: Ctrl+E case, Ctrl+R Lua pattern, Ctrl+T whole word |
 | Ctrl+G / Ctrl+Shift+G | Find next / previous |
 | Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
-| Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line) |
-| Ctrl+] | Jump to the matching bracket |
+| Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
+| Alt+] | Jump to the matching bracket |
+| Alt+I | Bookmark the line (bookmarks move with the text) |
+| Alt+Shift+Down / Up | Next / previous bookmark |
 
 | View and moving | |
 |---|---|
@@ -77,6 +82,7 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | End (Shift+Del) | End of the line |
 | PgUp / PgDn, Ctrl+Up / Ctrl+Down | Page up / down |
 | Esc | Drop the selection, then close the file |
+| F8 (Shift+F3) / F9 (Shift+F4) | Record keys (again to stop) / play them back |
 
 In prompts, Up and Down step through the history, Tab completes a path, and
 `//` starts the path again at `/`. The system menu has Save, Save all and

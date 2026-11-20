@@ -182,3 +182,21 @@ def test_help_list_turns_on_line_numbers(simulator):
     _key(simulator, "\n")
     assert _rows(simulator)[0].strip() == "1 abc"
     _quit(simulator)
+
+
+def test_find_as_you_type_then_type_over_the_match(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "hello world")
+    _ctrl(simulator, "f")
+    _type(simulator, "wor\n")
+    _type(simulator, "X")
+    assert _rows(simulator)[0] == "hello Xld"
+    _quit(simulator)
+
+
+def test_complete_a_word(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "elephant\nel")
+    _ctrl(simulator, "]")
+    assert _rows(simulator)[1] == "elephant"
+    _quit(simulator)

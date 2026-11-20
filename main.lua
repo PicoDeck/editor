@@ -383,15 +383,17 @@ local function prompt(label, default, opts)
         selected = false
     end
 
+    local reported = text   -- what on_change last saw (the default counts)
     draw()
     while true do
         local keys = wait_keys(draw)
+        local toggled = false
         for _, k in ipairs(keys) do
             local name, ch = k[1], k[2]
             local handled = false
             for _, t in ipairs(toggles) do
                 for _, tk in ipairs(t.keys) do
-                    if tk == name then t.set(not t.get()); handled = true end
+                    if tk == name then t.set(not t.get()); handled = true; toggled = true end
                 end
             end
             if name ~= "tab" then cycle = nil; note = nil end
@@ -476,6 +478,10 @@ local function prompt(label, default, opts)
                     end
                 end
             end
+        end
+        if opts.on_change and (text ~= reported or toggled) then
+            reported = text
+            opts.on_change(text)
         end
         draw()
     end

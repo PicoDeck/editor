@@ -234,6 +234,8 @@ function Editor:geometry()
     if self.settings.line_numbers then
         gutter = #tostring(n) + 1
         if gutter < 3 then gutter = 3 end
+    elseif d.buf.marks and #d.buf.marks > 0 then
+        gutter = 1
     end
     local sb = n > self.rows and 1 or 0
     return self.rows, gutter, self.cols - gutter - sb, sb
@@ -786,7 +788,7 @@ local function indent_lines(ed, dir)
 end
 cmd("indent", "Indent lines", function(ed) indent_lines(ed, 1) end)
 cmd("unindent", "Unindent lines", function(ed) indent_lines(ed, -1) end)
-bind("unindent", "C-tab", "A-tab", "A-[")
+bind("unindent", "C-tab", "A-tab")
 
 cmd("backspace", "Delete back", function(ed)
     if not ed:can_edit() then return end
@@ -1191,20 +1193,55 @@ function Editor:search_toggles()
 end
 
 cmd("find", "Find", function(ed)
+    local d = ed.doc
     local sel = ed:selected_text()
     local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
+    -- search as you type, from where the cursor was; Esc goes back there
+    local origin = { d.cy, d.cx, d.my, d.mx, d.sticky, d.top_y, d.top_seg, d.left,
+                     ed.search.text, ed.search.active }
+    local y1, _, y2, x2 = ed:selection()
+    local from_y, from_x = d.cy, d.cx
+    if y1 then from_y, from_x = y2, x2 end
+    local found_for = nil
+    local function restore()
+        d.cy, d.cx, d.my, d.mx, d.sticky, d.top_y, d.top_seg, d.left =
+            origin[1], origin[2], origin[3], origin[4], origin[5], origin[6], origin[7], origin[8]
+        ed.search.text, ed.search.active = origin[9], origin[10]
+    end
+    local on_change = nil
+    if not d.readonly then
+        on_change = function(text)
+            restore()
+            found_for = nil
+            if text == "" then return end
+            local fy, s, e = ed:find_next(text, from_y, from_x, false)
+            ed.search.text = text
+            if fy then
+                ed:select_match(fy, s, e)
+                found_for = text
+            else
+                ed.search.active = false
+            end
+            ed:scroll_to_cursor()
+        end
+    end
     local text = ed.host.prompt("Find:", default, {
-        history = ed.hist.find, toggles = ed:search_toggles(), select = true })
-    if not text then return end
-    if text == "" then text = ed.search.text end
-    if not text or text == "" then return end
-    ed.search.text = text
+        history = ed.hist.find, toggles = ed:search_toggles(), select = true,
+        on_change = on_change })
+    if not text then restore(); return end
+    if text == "" then text = origin[9] end
+    if not text or text == "" then restore(); return end
     push_hist(ed.hist.find, text)
     ed.state_dirty = true
-    local d = ed.doc
+    if found_for == text then
+        ed.search.text = text
+        ed.msg = nil
+        return
+    end
+    restore()
+    ed.search.text = text
     -- from the end of the selection: a selected match is the one before
-    local y1, _, y2, x2 = ed:selection()
-    if y1 then d.cy, d.cx = y2, x2 end
+    d.cy, d.cx = from_y, from_x
     ed:clear_mark()
     ed:do_find(false)
 end, { ro = true })
@@ -1307,12 +1344,14 @@ end, { ro = true })
 
 cmd("goto", "Go to line", function(ed)
     local d = ed.doc
-    local text = ed.host.prompt("Go to line[:column]:", "", { history = ed.hist["goto"] })
+    local text = ed.host.prompt("Go to line[:col] or %:", "", { history = ed.hist["goto"] })
     if not text or text == "" then return end
     push_hist(ed.hist["goto"], text)
     local n = d.buf:count()
     local ls, cs = text:match("^%s*([%-%+]?%d+)%s*[:, ]?%s*(%d*)%s*$")
     if text:match("^%s*%$%s*$") or text:match("^%s*end%s*$") then ls, cs = tostring(n), "" end
+    local pct = text:match("^%s*(%d+)%s*%%%s*$")
+    if pct then ls, cs = tostring(math.max(1, (n * tonumber(pct)) // 100)), "" end
     if not ls then ed:error("Not a line number: " .. text); return end
     local line = tonumber(ls)
     if ls:sub(1, 1) == "+" then line = d.cy + line
@@ -1397,7 +1436,7 @@ cmd("match_bracket", "Go to matching bracket", function(ed)
     if not y then ed:error("No matching bracket"); return end
     ed.doc.cy, ed.doc.cx = y, x
 end, { nav = true })
-bind("match_bracket", "C-]", "A-]")
+bind("match_bracket", "A-]", "A-[")
 
 -- ── Text transforms ──
 
@@ -1632,6 +1671,121 @@ cmd("insert_date", "Insert date and time", function(ed)
     local text = t.text or string.format("%02d:%02d", t.hour, t.min)
     ed:insert_text(text)
 end)
+
+-- ── Completion ──
+
+-- Complete the word before the cursor from the words in the file, nearest
+-- first; again cycles through the other candidates.
+cmd("complete", "Complete word", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    local st = ed.complete_state
+    if ed.last_cmd == "complete" and st and st.doc == d and st.y == d.cy and
+       st.x == d.cx and st.version == buf.version then
+        st.i = st.i % #st.cands + 1
+        local cand = st.cands[st.i]
+        ed:change("complete", function()
+            buf:delete(d.cy, st.x0, d.cy, d.cx)
+            d.cx = st.x0
+            ed:insert_at_cursor(cand:sub(#st.prefix + 1))
+        end)
+        st.x, st.version = d.cx, buf.version
+        ed:message(cand .. "  (" .. st.i .. "/" .. #st.cands .. ")")
+        return
+    end
+    local line = buf:line(d.cy)
+    local s = d.cx
+    while s > 1 and tu.is_word_byte(line:byte(s - 1)) do s = s - 1 end
+    local prefix = line:sub(s, d.cx - 1)
+    if prefix == "" then ed:message("No word to complete"); return end
+    local cands, seen = {}, { [prefix] = true }
+    local n = buf:count()
+    local function scan(y)
+        for w in buf:line(y):gmatch("[%w_\128-\255]+") do
+            if #w > #prefix and not seen[w] and w:sub(1, #prefix) == prefix then
+                seen[w] = true
+                cands[#cands + 1] = w
+            end
+        end
+    end
+    scan(d.cy)
+    for dist = 1, 3000 do
+        if #cands >= 20 then break end
+        local up, down = d.cy - dist, d.cy + dist
+        if up < 1 and down > n then break end
+        if up >= 1 then scan(up) end
+        if down <= n then scan(down) end
+    end
+    if #cands == 0 then ed:message("No completion for " .. prefix); return end
+    buf:seal()
+    ed:change("complete", function() ed:insert_at_cursor(cands[1]:sub(#prefix + 1)) end)
+    ed.complete_state = { doc = d, cands = cands, i = 1, prefix = prefix,
+                          x0 = s + #prefix, y = d.cy, x = d.cx, version = buf.version }
+    if #cands > 1 then ed:message(cands[1] .. "  (1/" .. #cands .. ", again for more)") end
+end)
+bind("complete", "C-]", "C-S-]")
+
+-- ── Bookmarks ──
+
+cmd("bookmark", "Bookmark line", function(ed)
+    local d = ed.doc
+    d.buf.marks = d.buf.marks or {}
+    local on = Buffer.toggle_mark(d.buf, d.cy)
+    ed:message(on and ("Bookmarked line " .. d.cy) or "Bookmark removed")
+end)
+local function jump_mark(ed, dir)
+    local d = ed.doc
+    local marks = d.buf.marks or {}
+    if #marks == 0 then ed:message("No bookmarks (Alt+I sets one)"); return end
+    local target
+    if dir > 0 then
+        for _, m in ipairs(marks) do if m > d.cy then target = m; break end end
+        target = target or marks[1]
+    else
+        for i = #marks, 1, -1 do if marks[i] < d.cy then target = marks[i]; break end end
+        target = target or marks[#marks]
+    end
+    d.cy, d.cx = target, 1
+end
+cmd("next_bookmark", "Next bookmark", function(ed) jump_mark(ed, 1) end, { nav = true })
+cmd("prev_bookmark", "Previous bookmark", function(ed) jump_mark(ed, -1) end, { nav = true })
+bind("bookmark", "A-insert", "C-f2")
+bind("next_bookmark", "A-pgdn", "C-f3")
+bind("prev_bookmark", "A-pgup", "C-S-f3")
+
+-- ── Macros ──
+
+cmd("macro_record", "Record macro (start / stop)", function(ed)
+    if ed.recording then
+        ed.recording = false
+        ed.macro = ed.macro_rec
+        ed.macro_rec = nil
+        ed:message("Recorded " .. #ed.macro .. " keys: F9 plays them")
+    else
+        ed.recording = true
+        ed.macro_rec = {}
+        ed:message("Recording keys: F8 to stop")
+    end
+end, { ro = true })
+cmd("macro_play", "Play macro", function(ed)
+    if ed.recording then ed:error("Stop recording first (F8)"); return end
+    if not ed.macro or #ed.macro == 0 then ed:message("No macro: F8 records one"); return end
+    local d = ed.doc
+    ed.playing = true
+    d.buf:begin("macro", d.cy, d.cx)
+    local ok, err = pcall(function()
+        for _, k in ipairs(ed.macro) do
+            ed:key(k[1], k[2])
+            if ed.quit or ed.doc ~= d then break end
+        end
+    end)
+    d.buf:finish(d.cy, d.cx)
+    ed.playing = false
+    if not ok then error(err, 0) end
+end)
+bind("macro_record", "f8", "A-:", "A-S-;")
+bind("macro_play", "f9", "A-;")
 
 -- ── Files ──
 
@@ -2013,9 +2167,10 @@ local SECTIONS = {
         "select_line", "duplicate", "move_up", "move_down", "comment",
         "indent", "unindent", "delete_word_left", "delete_word_right",
         "delete_to_end", "join", "justify", "upper", "lower", "sort", "trim",
-        "tabs_to_spaces", "spaces_to_tabs", "insert_date", "overwrite" } },
+        "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "overwrite",
+        "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "clear_search",
-        "goto", "match_bracket" } },
+        "goto", "match_bracket", "bookmark", "next_bookmark", "prev_bookmark" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
         "tab_width", "toggle_spaces", "toggle_autoindent", "fill_col",
@@ -2035,6 +2190,9 @@ local TIPS = {
     "Paths: Tab completes, // starts again at /",
     "Esc: drops the selection, then closes the file",
     "Cut with nothing selected cuts the line",
+    "Ctrl+] completes a word; again for the next",
+    "Alt+I bookmarks a line; Alt+Shift+Up/Down jump",
+    "F8 records keys, F9 plays them back",
 }
 
 function Editor:palette_items()
@@ -2096,7 +2254,15 @@ function Editor:run(id)
 end
 
 -- Handle one key. ch is the typed character for "char".
+local NOT_RECORDED = { macro_record = true, macro_play = true }
+
 function Editor:key(name, ch)
+    if self.recording and not self.playing then
+        local id = name ~= "char" and KEYMAP[name]
+        if not (id and NOT_RECORDED[id]) then
+            self.macro_rec[#self.macro_rec + 1] = { name, ch }
+        end
+    end
     self.keep_want = false
     local d = self.doc
     local id
@@ -2114,7 +2280,9 @@ function Editor:key(name, ch)
     if self.quit then return end
     d = self.doc
     if not self.keep_want then d.want = nil end
-    if id ~= "type" and id ~= "backspace" and id ~= "delete" then d.buf:seal() end
+    if id ~= "type" and id ~= "backspace" and id ~= "delete" and id ~= "complete" then
+        d.buf:seal()
+    end
     self.last_cmd = id
     self:scroll_to_cursor()
 end

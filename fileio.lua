@@ -200,12 +200,17 @@ function M.open_pager(path, progress)
     p.win_first = 0
     p.win = {}
     p.readonly = true
+    p.marks = {}
     p.version = 0
     p.dirty_from = 1
     return p
 end
 
 function Pager:count() return self.n end
+function Pager:is_marked(y)
+    for _, m in ipairs(self.marks) do if m == y then return true end end
+    return false
+end
 
 function Pager:load_window(y)
     local fs = M.fs

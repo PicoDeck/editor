@@ -35,7 +35,40 @@ function Buffer.new(lines)
     self.dirty_from = 1     -- lowest line changed since the view last looked
     self.version = 0        -- bumped by every change
     self.readonly = false
+    self.depth = 0
+    self.marks = {}         -- bookmarked lines; they move with the text
     return self
+end
+
+-- Bookmarks follow line inserts and deletes: n lines inserted after line
+-- y, or the lines y+1 .. y+n joined into line y.
+local function shift_marks(self, y, n)
+    local marks = self.marks
+    if #marks == 0 or n == 0 then return end
+    local out, seen = {}, {}
+    for _, m in ipairs(marks) do
+        if m > y then
+            m = m + n
+            if m <= y then m = y end
+        end
+        if not seen[m] then seen[m] = true; out[#out + 1] = m end
+    end
+    table.sort(out)
+    self.marks = out
+end
+
+function Buffer:toggle_mark(y)
+    for i, m in ipairs(self.marks) do
+        if m == y then table.remove(self.marks, i); return false end
+    end
+    self.marks[#self.marks + 1] = y
+    table.sort(self.marks)
+    return true
+end
+
+function Buffer:is_marked(y)
+    for _, m in ipairs(self.marks) do if m == y then return true end end
+    return false
 end
 
 function Buffer:count() return #self.lines end
@@ -66,6 +99,7 @@ local function raw_insert(self, y, x, text)
     for k = 2, n - 1 do lines[y + k - 1] = parts[k] end
     lines[y + n - 1] = last .. after
     touched(self, y)
+    shift_marks(self, y, n - 1)
     return y + n - 1, #last + 1
 end
 
@@ -90,6 +124,7 @@ local function raw_delete(self, y1, x1, y2, x2)
         local count = #lines
         table.move(lines, y2 + 1, count, y1 + 1)
         for k = count - gone + 1, count do lines[k] = nil end
+        shift_marks(self, y1, -gone)
     end
     touched(self, y1)
     return text
@@ -187,10 +222,11 @@ end
 -- A group of a "merge" kind (typing) carries on the previous group of the
 -- same kind when the cursor is where that one left it.
 
-local MERGE = { type = true, bksp = true, del = true }
+local MERGE = { type = true, bksp = true, del = true, complete = true }
 
 function Buffer:begin(kind, cy, cx)
-    if self.group then return end  -- nested: join the open one
+    if self.group then self.depth = self.depth + 1; return end  -- nested: join
+    self.depth = 1
     local top = self.undo_stack[#self.undo_stack]
     if MERGE[kind] and top and top.kind == kind and top.open and
        top.ay == cy and top.ax == cx and top.id ~= self.save_id then
@@ -208,6 +244,8 @@ end
 function Buffer:finish(cy, cx)
     local g = self.group
     if not g then return end
+    self.depth = self.depth - 1
+    if self.depth > 0 then return end
     self.group = nil
     g.auto = nil
     g.ay, g.ax = cy or g.by, cx or g.bx
@@ -231,7 +269,7 @@ function Buffer:can_redo() return #self.redo_stack > 0 end
 
 -- Undo the last group. Returns the cursor position before it, or nil.
 function Buffer:undo()
-    if self.group then self:finish() end
+    if self.group then self.depth = 1; self:finish() end
     local g = table.remove(self.undo_stack)
     if not g then return nil end
     g.open = false
@@ -250,7 +288,7 @@ end
 
 -- Redo the last undone group. Returns the cursor position after it, or nil.
 function Buffer:redo()
-    if self.group then self:finish() end
+    if self.group then self.depth = 1; self:finish() end
     local g = table.remove(self.redo_stack)
     if not g then return nil end
     for k = 1, #g.ops do
