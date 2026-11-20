@@ -1111,10 +1111,40 @@ test("every key binding names a command", function()
     for k, id in pairs(Editor.KEYMAP) do ok(Editor.CMDS[id], k .. " -> " .. id) end
 end)
 
+test("macro playback through a host key queue merges its undo steps", function()
+    local ed = make("x\n")
+    local queue = {}
+    ed.host.feed_keys = function(list) for i = #list, 1, -1 do table.insert(queue, 1, list[i]) end end
+    ed.host.records_keys = false
+    ed:key("end")
+    ed:key("f8"); ed:type("ab"); ed:key("f8")
+    ed:key("f9")
+    while #queue > 0 do local k = table.remove(queue, 1); ed:key(k[1], k[2]) end
+    lines(buf_lines(ed), { "xabab" })
+    ok(not ed.playing)
+    ed:key("C-z")
+    lines(buf_lines(ed), { "xab" })
+end)
+
+-- Every bound key is one the device's keyboard can send (main.lua's
+-- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
+-- symbol (the symbol itself comes), no F10 (the menu).
+test("bindings are keys the keyboard can send", function()
+    for k in pairs(Editor.KEYMAP) do
+        ok(not k:find("S%-up$") and not k:find("S%-down$"), k)
+        ok(not k:find("S%-[^%a]$") or k:find("S%-%a$"), k)
+        ok(not k:find("S%-tab$") and not k:find("S%-del$") and not k:find("S%-enter$"), k)
+        ok(not k:find("f10"), k)
+    end
+end)
+
 test("key labels", function()
     eq(Editor.key_label("C-S-s"), "Ctrl+Shift+S")
     eq(Editor.key_label("A-x"), "Alt+X")
     eq(Editor.key_label("pgdn"), "PgDn")
+    eq(Editor.key_label("f8"), "Shift+F3")
+    eq(Editor.key_label("C-f8"), "Ctrl+Shift+F3")
+    eq(Editor.key_label("A-insert"), "Alt+I")
 end)
 
 local filter = arg[1]

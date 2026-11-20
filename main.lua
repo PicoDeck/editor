@@ -102,6 +102,7 @@ local function draw_header(title)
         local name = ed:doc_name(d)
         local flag = d.readonly and " [RO]" or (d.buf:modified() and " [+]" or "")
         local pre = #ed.docs > 1 and string.format("%d/%d ", ed:doc_index(d) or 1, #ed.docs) or ""
+        name = tu.cells(name, 4).text      -- the font is ASCII: one cell a char
         local room = 34 - #pre - #flag
         if #name > room then name = name:sub(1, room - 2) .. ".." end
         title = pre .. name .. flag
@@ -214,9 +215,12 @@ local tstat = { n = 0, keys = 0, doc = 0, rest = 0, max = 0, last_key = 0 }
 -- (and scrolling onto them) mostly finds them ready.
 local warm = nil
 local WARM_ROWS = 6
+local warm_dirty = true   -- set by the main loop when keys or actions ran
 local function warm_step()
     local d = ed.doc
     if not d then return false end
+    if not warm_dirty and (not warm or #warm.jobs == 0) then return false end
+    warm_dirty = false
     local sig = doc_sig()
     if not warm or warm.sig ~= sig then
         local rows, _, w = ed:geometry()
@@ -327,12 +331,12 @@ end
 -- is down. The keyboard's repeats of that key (fresh presses with no
 -- release between) are dropped, but they also show it is still held: the
 -- driver cannot always see a release (one under Shift comes as another
--- key's code, or as nothing), so the repeat also stops when Shift or Alt
--- changes, when any other key arrives, and when the keyboard's repeats
+-- key's code, or as nothing), so the repeat also stops when Shift, Alt or
+-- Ctrl changes, when any other key arrives, and when the keyboard's repeats
 -- stop coming for REPEAT_ALIVE ms.
 local REPEAT_DELAY, REPEAT_RATE, REPEAT_ALIVE = 350, 45, 1200
 local REPEATS = { up = true, down = true, left = true, right = true, bksp = true, del = true }
-local MOD_MASK = BTN_SHIFT | BTN_ALT
+local MOD_MASK = BTN_SHIFT | BTN_ALT | BTN_CTRL
 local held = nil   -- { key, name, next = ms, seen = ms, mods }
 
 local function read_keys()
@@ -351,8 +355,8 @@ local function read_keys()
             elseif ev.type == "down" and REPEATS[base] and name then
                 held = { key = ev.key, name = name, next = now() + REPEAT_DELAY, seen = now(),
                          mods = input.getButtons() & MOD_MASK }
-            elseif held and not (ev.type == "char" and ev.key == held.key) then
-                held = nil            -- another key
+            elseif held and name and not (ev.type == "char" and ev.key == held.key) then
+                held = nil            -- another key (a modifier's own events are not)
             end
             if name then out[#out + 1] = { name, ch } end
         end
@@ -370,12 +374,41 @@ local function read_keys()
     return out
 end
 
--- Wait for keys, redrawing with draw() now and then (the cursor blink).
-local function wait_keys(draw)
-    local last = 0
+-- Keys wait in one queue that the main loop and every modal (prompt, ask,
+-- pick) take from, a key at a time: a key typed just after one that opens
+-- a prompt goes into the prompt, and the keys after a modal closes carry
+-- on in order. While a macro records, every key taken is recorded, those
+-- typed into prompts too; playing one puts its keys back into the queue.
+local key_queue = {}
+
+local function poll_keys()
+    local ks = read_keys()
+    for i = 1, #ks do key_queue[#key_queue + 1] = ks[i] end
+end
+
+local MACRO_KEYS = { macro_record = true, macro_play = true }
+local function pop_key()
+    local k = table.remove(key_queue, 1)
+    if k and ed and ed.recording and not ed.playing and not k.fed then
+        local id = k[1] ~= "char" and Editor.KEYMAP[k[1]]
+        if not (id and MACRO_KEYS[id]) then ed.macro_rec[#ed.macro_rec + 1] = { k[1], k[2] } end
+    end
+    return k
+end
+
+-- Are more keys waiting? (Reads the keyboard when the queue is empty.)
+local function more_keys()
+    if #key_queue == 0 then poll_keys() end
+    return #key_queue > 0
+end
+
+-- The next key, redrawing with draw() now and then (the cursor blink).
+local function next_key(draw)
+    local last = now()
     while true do
-        local keys = read_keys()
-        if #keys > 0 then return keys end
+        if #key_queue == 0 then poll_keys() end
+        local k = pop_key()
+        if k then return k end
         local t = now()
         if t - last >= IDLE_MS then
             draw()
@@ -475,106 +508,107 @@ local function prompt(label, default, opts)
     end
 
     local reported = text   -- what on_change last saw (the default counts)
+    local toggled = false
     draw()
     while true do
-        local keys = wait_keys(draw)
-        local toggled = false
-        for _, k in ipairs(keys) do
-            local name, ch = k[1], k[2]
-            local handled = false
-            for _, t in ipairs(toggles) do
-                for _, tk in ipairs(t.keys) do
-                    if tk == name then t.set(not t.get()); handled = true; toggled = true end
-                end
+        local k = next_key(draw)
+        local name, ch = k[1], k[2]
+        local handled = false
+        for _, t in ipairs(toggles) do
+            for _, tk in ipairs(t.keys) do
+                if tk == name then t.set(not t.get()); handled = true; toggled = true end
             end
-            if name ~= "tab" then cycle = nil; note = nil end
-            if handled then
-                -- a toggle
-            elseif name == "enter" then
-                return text
-            elseif name == "esc" then
-                return nil
-            elseif name == "char" then
-                if selected then set("", 1) end
-                text = text:sub(1, pos - 1) .. ch .. text:sub(pos)
-                pos = pos + #ch
-            elseif name == "bksp" then
-                if selected then set("", 1)
-                elseif pos > 1 then
-                    local p = tu.prev_pos(text, pos)
-                    text = text:sub(1, p - 1) .. text:sub(pos)
-                    pos = p
-                end
-            elseif name == "del" then
-                if selected then set("", 1)
-                elseif pos <= #text then
-                    text = text:sub(1, pos - 1) .. text:sub(tu.next_pos(text, pos))
-                end
-            elseif name == "C-k" then
-                set(text:sub(1, pos - 1), pos)
-            elseif name == "left" then
-                selected = false
-                pos = tu.prev_pos(text, pos)
-            elseif name == "right" then
-                selected = false
-                pos = tu.next_pos(text, pos)
-            elseif name == "C-left" then
-                selected = false
-                pos = tu.prev_word(text, pos)
-            elseif name == "C-right" then
-                selected = false
-                pos = tu.next_word(text, pos)
-            elseif name == "home" or name == "C-a" then
-                selected = false
-                pos = 1
-            elseif name == "end" or name == "C-e" then
-                selected = false
-                pos = #text + 1
-            elseif name == "up" then
-                if hi == 0 then edit_text = text end
-                if hi < #hist then hi = hi + 1; set(hist[hi]) end
-            elseif name == "down" then
-                if hi > 0 then
-                    hi = hi - 1
-                    set(hi == 0 and edit_text or hist[hi])
-                end
-            elseif name == "C-v" or name == "C-u" then
-                local clip = (ed.clip.text or ""):match("^[^\n]*")
-                if selected then set("", 1) end
-                text = text:sub(1, pos - 1) .. clip .. text:sub(pos)
-                pos = pos + #clip
-            elseif name == "tab" and opts.complete == "path" then
-                if cycle then
-                    cycle.i = cycle.i % #cycle.list + 1
-                    set(cycle.dir .. cycle.list[cycle.i])
-                    note = cycle.i .. "/" .. #cycle.list
-                else
-                    local p = ed:resolve(text) or text
-                    if text:sub(-1) == "/" and p:sub(-1) ~= "/" then p = p .. "/" end
-                    local dir, prefix, matches = complete_path(p)
-                    if dir and #matches == 1 then
-                        set(dir .. matches[1])
-                    elseif dir and #matches > 1 then
-                        local cp = common_prefix(matches)
-                        if #cp > #prefix then
-                            set(dir .. cp)
-                            note = #matches .. " matches"
-                        else
-                            cycle = { list = matches, i = 1, dir = dir }
-                            set(dir .. matches[1])
-                            note = "1/" .. #matches
-                        end
+        end
+        if name ~= "tab" then cycle = nil; note = nil end
+        if handled then
+            -- a toggle
+        elseif name == "enter" then
+            return text
+        elseif name == "esc" then
+            return nil
+        elseif name == "char" then
+            if selected then set("", 1) end
+            text = text:sub(1, pos - 1) .. ch .. text:sub(pos)
+            pos = pos + #ch
+        elseif name == "bksp" then
+            if selected then set("", 1)
+            elseif pos > 1 then
+                local p = tu.prev_pos(text, pos)
+                text = text:sub(1, p - 1) .. text:sub(pos)
+                pos = p
+            end
+        elseif name == "del" then
+            if selected then set("", 1)
+            elseif pos <= #text then
+                text = text:sub(1, pos - 1) .. text:sub(tu.next_pos(text, pos))
+            end
+        elseif name == "C-k" then
+            set(text:sub(1, pos - 1), pos)
+        elseif name == "left" then
+            selected = false
+            pos = tu.prev_pos(text, pos)
+        elseif name == "right" then
+            selected = false
+            pos = tu.next_pos(text, pos)
+        elseif name == "C-left" then
+            selected = false
+            pos = tu.prev_word(text, pos)
+        elseif name == "C-right" then
+            selected = false
+            pos = tu.next_word(text, pos)
+        elseif name == "home" or name == "C-a" then
+            selected = false
+            pos = 1
+        elseif name == "end" or name == "C-e" then
+            selected = false
+            pos = #text + 1
+        elseif name == "up" then
+            if hi == 0 then edit_text = text end
+            if hi < #hist then hi = hi + 1; set(hist[hi]) end
+        elseif name == "down" then
+            if hi > 0 then
+                hi = hi - 1
+                set(hi == 0 and edit_text or hist[hi])
+            end
+        elseif name == "C-v" or name == "C-u" then
+            local clip = (ed.clip.text or ""):match("^[^\n]*")
+            if selected then set("", 1) end
+            text = text:sub(1, pos - 1) .. clip .. text:sub(pos)
+            pos = pos + #clip
+        elseif name == "tab" and opts.complete == "path" then
+            if cycle then
+                cycle.i = cycle.i % #cycle.list + 1
+                set(cycle.dir .. cycle.list[cycle.i])
+                note = cycle.i .. "/" .. #cycle.list
+            else
+                local p = ed:resolve(text) or text
+                if text:sub(-1) == "/" and p:sub(-1) ~= "/" then p = p .. "/" end
+                local dir, prefix, matches = complete_path(p)
+                if dir and #matches == 1 then
+                    set(dir .. matches[1])
+                elseif dir and #matches > 1 then
+                    local cp = common_prefix(matches)
+                    if #cp > #prefix then
+                        set(dir .. cp)
+                        note = #matches .. " matches"
                     else
-                        note = "no match"
+                        cycle = { list = matches, i = 1, dir = dir }
+                        set(dir .. matches[1])
+                        note = "1/" .. #matches
                     end
+                else
+                    note = "no match"
                 end
             end
         end
-        if opts.on_change and (text ~= reported or toggled) then
-            reported = text
-            opts.on_change(text)
+        if not more_keys() then
+            if opts.on_change and (text ~= reported or toggled) then
+                reported = text
+                toggled = false
+                opts.on_change(text)
+            end
+            draw()
         end
-        draw()
     end
 end
 
@@ -604,15 +638,14 @@ local function ask(question, choices)
     end
     draw()
     while true do
-        for _, k in ipairs(wait_keys(draw)) do
-            local name, ch = k[1], k[2]
-            if name == "esc" then return nil end
-            if name == "enter" then return choices[1][1] end
-            if name == "char" then
-                local l = ch:lower()
-                for _, c in ipairs(choices) do
-                    if c[1] == l then return l end
-                end
+        local k = next_key(draw)
+        local name, ch = k[1], k[2]
+        if name == "esc" then return nil end
+        if name == "enter" then return choices[1][1] end
+        if name == "char" then
+            local l = ch:lower()
+            for _, c in ipairs(choices) do
+                if c[1] == l then return l end
             end
         end
     end
@@ -627,7 +660,9 @@ local function list_row(left, right, selected, dim, width, header)
     local bg = selected and theme.sel_bg or theme.bg
     local lfg = dim and theme.dim or theme.fg
     if header then lfg = theme.op; bg = theme.line_bg end
-    right = right or ""
+    -- one cell a character (the font is ASCII), so the columns line up
+    left = tu.cells(left, 4).text
+    right = tu.cells(right or "", 4).text
     local maxr = math.max(0, width - #left - 3)
     if #right > maxr then right = maxr > 3 and (".." .. right:sub(-(maxr - 2))) or "" end
     left = left:sub(1, width - 1)
@@ -651,11 +686,13 @@ local function pick(title, items, opts)
     local show_filter = opts.filter
     local list_rows = show_filter and ROWS - 1 or ROWS
 
-    -- headers and tips are shown but never chosen
+    -- headers are shown but never selected; tips can be (to scroll to
+    -- them) but Enter does nothing there
     local function choosable(vi)
         local it = vis[vi] and items[vis[vi]]
-        return it and not it.header and not it.info
+        return it and not it.header
     end
+    -- the next selectable row from sel in dir, wrapping round (up/down)
     local function step(dir)
         local n = #vis
         if n == 0 then return end
@@ -666,11 +703,20 @@ local function pick(title, items, opts)
             if choosable(s) then sel = s; return end
         end
     end
+    -- a selectable row at or near sel, looking in dir first, no wrapping
     local function settle(dir)
-        if #vis == 0 then sel = 1; return end
-        if sel > #vis then sel = #vis end
+        local n = #vis
+        if n == 0 then sel = 1; return end
+        if sel > n then sel = n end
         if sel < 1 then sel = 1 end
-        if not choosable(sel) then step(dir or 1) end
+        if choosable(sel) then return end
+        for _, d in ipairs({ dir or 1, -(dir or 1) }) do
+            local s = sel + d
+            while s >= 1 and s <= n do
+                if choosable(s) then sel = s; return end
+                s = s + d
+            end
+        end
     end
 
     local function refilter()
@@ -695,6 +741,11 @@ local function pick(title, items, opts)
         apply_font()
         if sel < top then top = sel end
         if sel > top + list_rows - 1 then top = sel - list_rows + 1 end
+        -- the header just above the selection stays in view
+        if top == sel and sel > 1 and items[vis[sel - 1]] and items[vis[sel - 1]].header then
+            top = sel - 1
+        end
+        if top < 1 then top = 1 end
         local sb = #vis > list_rows
         term:setScrollbar(sb)
         if sb then term:setScrollInfo(#vis, top - 1) end
@@ -736,45 +787,45 @@ local function pick(title, items, opts)
 
     draw()
     while true do
-        for _, k in ipairs(wait_keys(draw)) do
-            local name, ch = k[1], k[2]
-            local n = #vis
-            if name == "esc" then
-                if filter ~= "" then filter = ""; refilter() else return nil end
-            elseif name == "enter" then
-                if n > 0 and choosable(sel) then return vis[sel] end
-            elseif name == "up" then step(-1)
-            elseif name == "down" then step(1)
-            elseif name == "pgup" or name == "C-up" then sel = math.max(1, sel - list_rows); settle(-1)
-            elseif name == "pgdn" or name == "C-down" then sel = math.min(n, sel + list_rows); settle(1)
-            elseif name == "home" then sel = 1; settle(1)
-            elseif name == "end" then sel = n; settle(-1)
-            elseif name == "bksp" then
-                if #filter > 0 then filter = filter:sub(1, -2); refilter() end
-            elseif name == "char" and show_filter then
-                filter = filter .. ch
-                sel = 1
-                refilter()
-            end
+        local k = next_key(draw)
+        local name, ch = k[1], k[2]
+        local n = #vis
+        if name == "esc" then
+            if filter ~= "" then filter = ""; refilter() else return nil end
+        elseif name == "enter" then
+            local it = vis[sel] and items[vis[sel]]
+            if it and not it.header and not it.info then return vis[sel] end
+        elseif name == "up" then step(-1)
+        elseif name == "down" then step(1)
+        elseif name == "pgup" or name == "C-up" then sel = math.max(1, sel - list_rows); settle(-1)
+        elseif name == "pgdn" or name == "C-down" then sel = math.min(n, sel + list_rows); settle(1)
+        elseif name == "home" then sel = 1; top = 1; settle(1)
+        elseif name == "end" then sel = n; settle(-1)
+        elseif name == "bksp" then
+            if #filter > 0 then filter = filter:sub(1, -2); refilter() end
+        elseif name == "char" and show_filter then
+            filter = filter .. ch
+            sel = 1
+            top = 1
+            refilter()
         end
-        draw()
+        if not more_keys() then draw() end
     end
 end
 
 -- ── Progress ─────────────────────────────────────────────────────────────────
 
 -- Returns true when Esc was pressed (a search through files stops then).
-local last_progress = 0
+local last_progress = nil
 local function progress(label, done, total)
     local t = now()
-    if t - last_progress < 150 then return false end
+    if last_progress and t - last_progress < 150 then return false end
     last_progress = t
-    input.update()
+    -- an Esc stops it; other keys wait their turn
+    poll_keys()
     local cancel = false
-    while true do
-        local ev = input.pollEvent()
-        if not ev then break end
-        if ev.type == "down" and KEYS[ev.key or 0] == "esc" then cancel = true end
+    for i = #key_queue, 1, -1 do
+        if key_queue[i][1] == "esc" then table.remove(key_queue, i); cancel = true end
     end
     bar()
     local pct = total > 0 and math.floor(done / total * 100) or 0
@@ -792,6 +843,11 @@ local CLIP_PATH = fs.appPath("clipboard.txt")
 
 local host = {}
 host.now = now
+host.records_keys = true     -- main.lua records macros as keys leave the queue
+-- Put keys at the front of the queue (a macro playing back).
+function host.feed_keys(list)
+    for i = #list, 1, -1 do table.insert(key_queue, 1, list[i]) end
+end
 host.prompt = prompt
 host.ask = ask
 host.pick = pick
@@ -822,11 +878,17 @@ function host.clock()
     if not c or not c.synced then return c end
     c.text = string.format("%02d:%02d", c.hour, c.min)
     if c.epoch and c.epoch > 0 then
-        -- the date from the epoch, in the device's time zone (hour already is)
-        local days = c.epoch // 86400
-        local h_utc = (c.epoch % 86400) // 3600
-        local shift = c.hour - h_utc
-        if shift > 12 then days = days - 1 elseif shift < -12 then days = days + 1 end
+        -- the date from the epoch in the configured time zone (minutes)
+        local off = pc.sysconfig and tonumber(pc.sysconfig.get("tz_offset") or "")
+        local days
+        if off then
+            days = (c.epoch + off * 60) // 86400
+        else
+            days = c.epoch // 86400
+            local h_utc = (c.epoch % 86400) // 3600
+            local shift = c.hour - h_utc
+            if shift > 12 then days = days - 1 elseif shift < -12 then days = days + 1 end
+        end
         local z = days + 719468
         local era = z // 146097
         local doe = z - era * 146097
@@ -871,7 +933,11 @@ local function save_clip()
     if not ed.clip_dirty then return end
     ed.clip_dirty = false
     local text = ed.clip.text or ""
-    if #text > 64 * 1024 then return end
+    if #text > 64 * 1024 then
+        -- too big to keep: the old one must not come back either
+        if fs.exists(CLIP_PATH) then fs.delete(CLIP_PATH) end
+        return
+    end
     write_file(CLIP_PATH, (ed.clip.linewise and "lines\n" or "chars\n") .. text)
 end
 
@@ -901,7 +967,7 @@ local function start_screen()
     local recs = ed:recoveries()
     if #ed.recent == 0 and #recs == 0 then
         local p = host.browse(ed.last_dir)
-        if p then ed:open_path(p) else ed:new_file() end
+        if not (p and ed:open_path(p)) then ed:new_file() end
         return
     end
     local items = {}
@@ -937,6 +1003,10 @@ local function run_key(name, ch)
         if type(err) ~= "string" then error(err, 0) end
         local d = ed.doc
         if d and d.buf and d.buf.group then d.buf:finish(d.cy, d.cx) end
+        -- a macro playing back stops here (its end marker still runs)
+        for i = #key_queue, 1, -1 do
+            if key_queue[i].fed and key_queue[i][1] ~= "__macro_end" then table.remove(key_queue, i) end
+        end
         sys.log("editor error: " .. tostring(err))
         ed:error("Error: " .. tostring(err))
     end
@@ -971,29 +1041,38 @@ local function main()
     end)
 
     start_screen()
+    if not ed.doc then ed:new_file() end
 
-    local last_draw = 0
+    local last_draw = now()
     local drawn_msg = nil
     local last_key = now()
     draw_editor()
     while not ed.quit do
-        local keys = read_keys()
-        if #keys > 0 then last_key = now() end
-        local tk = TIMING and #keys > 0 and sys.getTimeUs()
-        for _, k in ipairs(keys) do
+        poll_keys()
+        local had = #key_queue > 0
+        if had then last_key = now(); warm_dirty = true end
+        local tk = TIMING and had and sys.getTimeUs()
+        while #key_queue > 0 and not ed.quit do
+            local k = pop_key()
             run_key(k[1], k[2])
-            if ed.quit then break end
         end
         if tk then t_keys = t_keys + sys.getTimeUs() - tk end
         if pending then
             local p = pending
             pending = nil
-            if p == "save" then ed:save_doc(ed.doc)
-            elseif p == "save_quit" then
-                for _, d in ipairs(ed.docs) do
-                    if d.buf:modified() then ed:switch_to(d); ed:save_doc(d) end
+            warm_dirty = true
+            local ok, err = pcall(function()
+                if p == "save" then ed:save_doc(ed.doc)
+                elseif p == "save_quit" then
+                    for _, d in ipairs(ed.docs) do
+                        if d.buf:modified() then ed:switch_to(d); ed:save_doc(d) end
+                    end
+                    ed:quit_all()
                 end
-                ed:quit_all()
+            end)
+            if not ok then
+                if type(err) ~= "string" then error(err, 0) end
+                ed:error("Error: " .. err)
             end
         end
         if ed.quit then break end
@@ -1009,7 +1088,7 @@ local function main()
         end
         local t = now()
         local msg_gone = ed.msg and drawn_msg == ed.msg_time and t - ed.msg_time >= MSG_MS
-        if #keys > 0 or t - last_draw >= IDLE_MS or msg_gone then
+        if had or t - last_draw >= IDLE_MS or msg_gone then
             draw_editor()
             last_draw = t
             drawn_msg = (ed.msg and t - ed.msg_time < MSG_MS) and ed.msg_time or nil

@@ -549,8 +549,13 @@ local KEY_LABEL = {
     insert = "Ins", up = "Up", down = "Down", left = "Left", right = "Right",
     enter = "Enter", bksp = "Bksp", del = "Del", tab = "Tab", esc = "Esc",
     space = "Space",
+    -- the keyboard has F1-F5; F6-F9 are Shift+F1-F4
+    f6 = "Shift+F1", f7 = "Shift+F2", f8 = "Shift+F3", f9 = "Shift+F4",
 }
+-- Whole labels where the parts would mislead (Alt+I sends Insert).
+local KEY_LABEL_FULL = { ["A-insert"] = "Alt+I" }
 function Editor.key_label(k)
+    if KEY_LABEL_FULL[k] then return KEY_LABEL_FULL[k] end
     local prefix = ""
     while true do
         local m, rest = k:match("^([CAS])%-(.+)$")
@@ -694,8 +699,8 @@ bind("home", "home")
 bind("end", "end")
 bind("page_up", "pgup", "C-up")
 bind("page_down", "pgdn", "C-down")
-bind("top", "C-home", "A-\\", "C-S-up")
-bind("bottom", "C-end", "A-/", "C-S-down")
+bind("top", "C-home", "A-\\")
+bind("bottom", "C-end", "A-/")
 
 -- ── Selection ──
 
@@ -1185,8 +1190,8 @@ local function move_lines(ed, dir)
 end
 cmd("move_up", "Move line up", function(ed) move_lines(ed, -1) end)
 cmd("move_down", "Move line down", function(ed) move_lines(ed, 1) end)
-bind("move_up", "A-up", "A-S-up")
-bind("move_down", "A-down", "A-S-down")
+bind("move_up", "A-up")
+bind("move_down", "A-down")
 
 -- ── Undo ──
 
@@ -1997,7 +2002,7 @@ cmd("complete", "Complete word", function(ed)
                           x0 = s + #prefix, y = d.cy, x = d.cx, version = buf.version }
     if #cands > 1 then ed:message(cands[1] .. "  (1/" .. #cands .. ", again for more)") end
 end)
-bind("complete", "C-]", "C-S-]")
+bind("complete", "C-]", "C-}")
 
 -- ── Bookmarks ──
 
@@ -2025,7 +2030,7 @@ cmd("next_bookmark", "Next bookmark", function(ed) jump_mark(ed, 1) end, { nav =
 cmd("prev_bookmark", "Previous bookmark", function(ed) jump_mark(ed, -1) end, { nav = true })
 bind("bookmark", "A-insert", "C-f2")
 bind("next_bookmark", "A-pgdn", "C-f3")
-bind("prev_bookmark", "A-pgup", "C-S-f3")
+bind("prev_bookmark", "A-pgup", "C-f8")
 
 -- ── Macros ──
 
@@ -2041,27 +2046,11 @@ cmd("macro_record", "Record macro (start / stop)", function(ed)
         ed:message("Recording keys: F8 to stop")
     end
 end, { ro = true })
-cmd("macro_play", "Play macro", function(ed)
-    if ed.recording then ed:error("Stop recording first (F8)"); return end
-    if not ed.macro or #ed.macro == 0 then ed:message("No macro: F8 records one"); return end
-    local d = ed.doc
-    local buf = d.buf
-    -- the keys run as they did when recorded (an undo in them undoes one
-    -- step); then the steps they added become one, so one undo takes the
-    -- whole playback back
-    local stack = buf.undo_stack
-    local base_n = stack and #stack
-    local base = stack and stack[base_n]
-    buf:seal()
-    ed.playing = true
-    local ok, err = pcall(function()
-        for _, k in ipairs(ed.macro) do
-            ed:key(k[1], k[2])
-            if ed.quit or ed.doc ~= d then break end
-        end
-    end)
-    ed.playing = false
-    if stack and buf.undo_stack == stack and stack[base_n] == base and #stack > base_n + 1 then
+-- After a playback: the undo steps its keys added become one.
+function Editor:macro_end(st)
+    self.playing = false
+    local buf, stack, base_n = st.buf, st.stack, st.base_n
+    if buf.undo_stack == stack and stack[base_n] == st.base and #stack > base_n + 1 then
         local merged = { kind = "macro", ops = {}, id = buf.next_id, open = false }
         buf.next_id = buf.next_id + 1
         for k = base_n + 1, #stack do
@@ -2073,9 +2062,38 @@ cmd("macro_play", "Play macro", function(ed)
         for k = #stack, base_n + 1, -1 do stack[k] = nil end
         stack[base_n + 1] = merged
     end
+end
+
+cmd("macro_play", "Play macro", function(ed)
+    if ed.recording then ed:error("Stop recording first (F8)"); return end
+    if not ed.macro or #ed.macro == 0 then ed:message("No macro: F8 records one"); return end
+    local d = ed.doc
+    local buf = d.buf
+    -- the keys run as they did when recorded (an undo in them undoes one
+    -- step; keys typed into a prompt go to the prompt); then the steps
+    -- they added become one, so one undo takes the whole playback back
+    local stack = buf.undo_stack or {}
+    local st = { buf = buf, stack = stack, base_n = #stack, base = stack[#stack] }
+    buf:seal()
+    ed.playing = true
+    if ed.host.feed_keys then
+        -- through the host's key queue, so prompts and lists get theirs
+        local list = {}
+        for _, k in ipairs(ed.macro) do list[#list + 1] = { k[1], k[2], fed = true } end
+        list[#list + 1] = { "__macro_end", st, fed = true }
+        ed.host.feed_keys(list)
+        return
+    end
+    local ok, err = pcall(function()
+        for _, k in ipairs(ed.macro) do
+            ed:key(k[1], k[2])
+            if ed.quit or ed.doc ~= d then break end
+        end
+    end)
+    ed:macro_end(st)
     if not ok then error(err, 0) end
 end)
-bind("macro_record", "f8", "A-:", "A-S-;")
+bind("macro_record", "f8", "A-:")
 bind("macro_play", "f9", "A-;")
 
 -- ── Find in files ──
@@ -2969,7 +2987,8 @@ end
 local NOT_RECORDED = { macro_record = true, macro_play = true }
 
 function Editor:key(name, ch)
-    if self.recording and not self.playing then
+    if name == "__macro_end" then self:macro_end(ch); return end
+    if self.recording and not self.playing and not self.host.records_keys then
         local id = name ~= "char" and KEYMAP[name]
         if not (id and NOT_RECORDED[id]) then
             self.macro_rec[#self.macro_rec + 1] = { name, ch }

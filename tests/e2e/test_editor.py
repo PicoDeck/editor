@@ -107,6 +107,13 @@ def _ctrl(sim, k, shift=False):
     sim.call("inject_button", {"button": "ctrl", "action": "release"})
 
 
+def _home(sim):
+    """Home is Shift+Tab on the PicoCalc keyboard."""
+    sim.call("inject_button", {"button": "shift", "action": "press"})
+    _key(sim, "tab")
+    sim.call("inject_button", {"button": "shift", "action": "release"})
+
+
 def _rows(sim):
     time.sleep(0.3)
     return sim.get_terminal_buffer()["lines"]
@@ -239,4 +246,37 @@ def test_a_held_arrow_repeats(simulator):
     assert 8 <= moved <= 22, moved
     time.sleep(0.5)
     assert simulator.get_terminal_buffer()["cursor_y"] == moved   # it stops
+    _quit(simulator)
+
+
+def test_keys_typed_fast_after_ctrl_f_go_into_the_prompt(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "abc x")
+    _home(simulator)
+    # Ctrl+F and the next key in one poll, without waiting in between
+    simulator.call("inject_button", {"button": "ctrl", "action": "press"})
+    simulator.keypress("f")
+    simulator.call("inject_button", {"button": "ctrl", "action": "release"})
+    seq = simulator.keypress("x")["input_seq"]
+    simulator.wait_input_consumed(seq)
+    _key(simulator, "\n")
+    _type(simulator, "X")
+    assert _rows(simulator)[0] == "abc X"
+    _quit(simulator)
+
+
+def test_a_macro_replays_what_was_typed_into_a_prompt(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "ab ab")
+    _home(simulator)
+    _key(simulator, "f8")                  # record
+    _ctrl(simulator, "f")
+    _type(simulator, "b\n")
+    _type(simulator, "Z")
+    _key(simulator, "f8")                  # stop
+    assert _rows(simulator)[0] == "aZ ab"
+    _key(simulator, "f9")                  # play: finds the next b, types Z
+    assert _rows(simulator)[0] == "aZ aZ"
+    _ctrl(simulator, "z")                  # one undo takes the playback back
+    assert _rows(simulator)[0] == "aZ ab"
     _quit(simulator)
