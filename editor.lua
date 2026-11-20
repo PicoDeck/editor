@@ -660,8 +660,8 @@ bind("up", "up")
 bind("down", "down")
 bind("word_left", "C-left")
 bind("word_right", "C-right")
-bind("home", "home", "A-left")
-bind("end", "end", "A-right")
+bind("home", "home")
+bind("end", "end")
 bind("page_up", "pgup", "C-up")
 bind("page_down", "pgdn", "C-down")
 bind("top", "C-home", "A-\\", "C-S-up")
@@ -1219,8 +1219,48 @@ function Editor:do_find(back)
         return false
     end
     self:select_match(fy, s, e)
-    if wrapped then self:message("Search wrapped") else self.msg = nil end
+    local i, n = self:match_index(needle, fy, s)
+    local count = n and string.format("%d of %d", i, n) or nil
+    if wrapped then
+        self:message("Search wrapped" .. (count and ("  (" .. count .. ")") or ""))
+    elseif count then
+        self:message(count)
+    else
+        self.msg = nil
+    end
     return true
+end
+
+-- Which match (y, s) is, and how many there are: i, n. nil for a big file
+-- or a pattern with too many matches. Cached per search and text version.
+function Editor:match_index(needle, y, s)
+    local d = self.doc
+    local buf = d.buf
+    if d.readonly or buf:count() > 5000 then return nil end
+    local srch = self.search
+    local key = needle .. (srch.case and "C" or "c") .. (srch.pattern and "P" or "p") ..
+        (srch.word and "W" or "w")
+    local ml = self.match_list
+    if not ml or ml.key ~= key or ml.buf ~= buf or ml.version ~= buf.version then
+        ml = { key = key, buf = buf, version = buf.version, ys = {}, ss = {} }
+        local ys, ss = ml.ys, ml.ss
+        for yy = 1, buf:count() do
+            local line = buf:line(yy)
+            local i = 1
+            while true do
+                local ms, me = self:find_in(line, needle, i)
+                if not ms then break end
+                ys[#ys + 1], ss[#ss + 1] = yy, ms
+                if #ys > 9999 then self.match_list = nil; return nil end
+                i = me + 1
+            end
+        end
+        self.match_list = ml
+    end
+    for k = 1, #ml.ys do
+        if ml.ys[k] == y and ml.ss[k] == s then return k, #ml.ys end
+    end
+    return nil
 end
 
 function Editor:search_toggles()
@@ -1262,8 +1302,11 @@ cmd("find", "Find", function(ed)
             if fy then
                 ed:select_match(fy, s, e)
                 found_for = text
+                local i, n = ed:match_index(text, fy, s)
+                if n then ed:message(i .. " of " .. n) end
             else
                 ed.search.active = false
+                ed:message("Not found")
             end
             ed:scroll_to_cursor()
         end
@@ -1278,7 +1321,6 @@ cmd("find", "Find", function(ed)
     ed.state_dirty = true
     if found_for == text then
         ed.search.text = text
-        ed.msg = nil
         return
     end
     restore()
@@ -1830,6 +1872,101 @@ end)
 bind("macro_record", "f8", "A-:", "A-S-;")
 bind("macro_play", "f9", "A-;")
 
+-- ── Back and forward ──
+-- Commands that jump (go to line, find, the bracket, the ends, bookmarks,
+-- other files) leave the place they left on a back list; Alt+Left goes
+-- back there and Alt+Right forward again.
+
+local function here(ed) return { doc = ed.doc, y = ed.doc.cy, x = ed.doc.cx } end
+
+local function go(ed, pos)
+    if pos.doc ~= ed.doc then ed:switch_to(pos.doc) end
+    local d = ed.doc
+    d.cy, d.cx = pos.y, pos.x
+    ed:clear_mark()
+    ed:clamp_cursor()
+end
+
+local function live(ed, pos) return ed:doc_index(pos.doc) ~= nil end
+
+function Editor:push_jump(pos)
+    self.back = self.back or {}
+    local top = self.back[#self.back]
+    if top and top.doc == pos.doc and top.y == pos.y then return end
+    self.back[#self.back + 1] = pos
+    if #self.back > 50 then table.remove(self.back, 1) end
+    self.fwd = {}
+end
+
+cmd("back", "Go back", function(ed)
+    ed.back = ed.back or {}
+    while #ed.back > 0 do
+        local pos = table.remove(ed.back)
+        if live(ed, pos) then
+            ed.fwd = ed.fwd or {}
+            ed.fwd[#ed.fwd + 1] = here(ed)
+            go(ed, pos)
+            return
+        end
+    end
+    ed:message("Nowhere to go back to")
+end)
+cmd("forward", "Go forward", function(ed)
+    ed.fwd = ed.fwd or {}
+    while #ed.fwd > 0 do
+        local pos = table.remove(ed.fwd)
+        if live(ed, pos) then
+            ed.back = ed.back or {}
+            ed.back[#ed.back + 1] = here(ed)
+            go(ed, pos)
+            return
+        end
+    end
+    ed:message("Nowhere to go forward to")
+end)
+bind("back", "A-left")
+bind("forward", "A-right")
+
+-- ── Syntax check ──
+-- Lua is compiled (load() does not run it); JSON goes through the host's
+-- decoder. Returns true, false + line + message, or nil (no checker).
+
+function Editor:check(d)
+    d = d or self.doc
+    if d.readonly or not d.buf.lines then return nil end
+    if d.lang_key == "lua" then
+        local text = d.buf:concat("\n")
+        local f, err = load(text, "=" .. self:doc_name(d), "t")
+        if f then return true end
+        err = tostring(err)
+        local line, msg = err:match(":(%d+): (.*)$")
+        return false, tonumber(line) or 1, msg or err
+    elseif d.lang_key == "json" and self.host.json_error then
+        local text = d.buf:concat("\n")
+        local err = self.host.json_error(text)
+        if not err then return true end
+        local pos = tonumber(err:match("at byte (%d+)")) or 1
+        local line = 1
+        for _ in text:sub(1, pos):gmatch("\n") do line = line + 1 end
+        local msg = err:gsub("^json%.decode: ", ""):gsub(" at byte %d+", "")
+        return false, line, msg
+    end
+    return nil
+end
+
+cmd("check", "Check syntax (Lua, JSON)", function(ed)
+    local d = ed.doc
+    local okc, line, msg = ed:check(d)
+    if okc == nil then ed:message("No syntax check for " .. d.lang.name); return end
+    if okc then ed:message(d.lang.name .. " syntax OK"); return end
+    ed:push_jump(here(ed))
+    d.cy, d.cx = line, 1
+    ed:clear_mark()
+    ed:clamp_cursor()
+    ed:error("Line " .. line .. ": " .. msg)
+end, { ro = true })
+bind("check", "C-t")
+
 -- ── Files ──
 
 function Editor:find_doc(path)
@@ -1948,6 +2085,13 @@ function Editor:save_doc(d, ask)
     local n = d.buf:count()
     self:message(string.format("Saved %s: %d line%s, %d bytes", fileio.basename(path), n,
         n == 1 and "" or "s", info))
+    -- a quick check of what was saved: a syntax error shows, the save stands
+    if n <= 3000 then
+        local okc, line, msg = self:check(d)
+        if okc == false then
+            self:error(string.format("Saved, but line %d: %s (Ctrl+T)", line, msg))
+        end
+    end
     return true
 end
 
@@ -2333,7 +2477,8 @@ local SECTIONS = {
         "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "overwrite",
         "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "clear_search",
-        "goto", "match_bracket", "bookmark", "next_bookmark", "prev_bookmark" } },
+        "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
+        "prev_bookmark", "check" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
         "tab_width", "toggle_spaces", "toggle_autoindent", "fill_col",
@@ -2356,6 +2501,8 @@ local TIPS = {
     "Ctrl+] completes a word; again for the next",
     "Alt+I bookmarks a line; Alt+Shift+Up/Down jump",
     "F8 records keys, F9 plays them back",
+    "Alt+Left / Alt+Right: back and forward after jumps",
+    "Ctrl+T checks Lua or JSON; saving checks too",
 }
 
 function Editor:palette_items()
@@ -2400,10 +2547,16 @@ end
 
 -- ── Dispatch ─────────────────────────────────────────────────────────────────
 
+local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true,
+    match_bracket = true, top = true, bottom = true, next_bookmark = true,
+    prev_bookmark = true, switch = true, next_file = true, prev_file = true,
+    open = true, open_path = true }
+
 function Editor:run(id)
     local c = CMDS[id]
     if not c then return end
     local d = self.doc
+    local from = JUMPS[id] and here(self)
     if c.nav then
         -- moving: a transient selection goes, a sticky mark extends
         local had = d.my and not d.sticky
@@ -2414,6 +2567,10 @@ function Editor:run(id)
         c.fn(self)
     end
     if c.vert then self.keep_want = true end
+    -- a jump that went somewhere: remember where it left
+    if from and (self.doc ~= from.doc or self.doc.cy ~= from.y) and self:doc_index(from.doc) then
+        self:push_jump(from)
+    end
 end
 
 -- Handle one key. ch is the typed character for "char".

@@ -767,6 +767,13 @@ function host.default_dir()
     return (fs.appPath("x"):gsub("/x$", ""))
 end
 host.data_dir = host.default_dir
+function host.json_error(text)
+    if not pc.json then return nil end
+    local ok, v, err = pcall(pc.json.decode, text)
+    if not ok then return tostring(v) end
+    if v == nil and err then return err end
+    return nil
+end
 function host.mem_free()
     local m = sys.getMemInfo()
     return m and m.psram_free

@@ -11,8 +11,11 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
   and several cuts in a row collect together, as in nano.
 - Selection with a mark (Ctrl+Space, then move), since the keyboard has no
   Shift+arrows
-- Find (case, Lua pattern and whole-word options), find next and previous,
-  replace with a confirmation for each match or all at once, and go to line
+- Find (case, Lua pattern and whole-word options) with a match count, find
+  next and previous, replace with a confirmation for each match or all at
+  once, go to line, and back/forward through the places you jumped from
+- A syntax check for Lua (compiled, not run) and JSON, on Ctrl+T and after
+  every save
 - Syntax colours for Lua, Python, C/C++, JavaScript/JSON, shell, Makefiles,
   INI/TOML/YAML, Markdown, HTML/XML, CSS and diffs
 - Auto-indent, smart Home, a closing brace that dedents, comment toggling,
@@ -74,6 +77,8 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
 | Alt+] | Jump to the matching bracket |
+| Alt+Left / Alt+Right | Back / forward through jumps (go to line, find, bracket, bookmarks, files) |
+| Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |
 
