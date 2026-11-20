@@ -1,5 +1,7 @@
--- Text Editor for PicoDeck (Terminal SDK version)
--- Nano-like text editor with full editing capabilities
+-- Text Editor for PicoDeck: the device side. The editor itself (editor.lua)
+-- knows nothing of the screen or keyboard; this file turns keyboard events
+-- into key names, draws the document through the terminal widget, and gives
+-- the editor its prompts, dialogs and lists.
 
 local pc    = picocalc
 local disp  = pc.display
@@ -8,1016 +10,791 @@ local fs    = pc.fs
 local sys   = pc.sys
 local ui    = pc.ui
 
--- Terminal setup: 53 cols, and the rows that fit between the header and the
--- footer: (302 - 21) / 12 = 23
-local TERM_COLS = 53
-local TERM_ROWS = 23
-local TEXT_ROWS = 23
+local Editor = require("editor")
+local View   = require("view")
+local fileio = require("fileio")
+local tu     = require("textutil")
 
--- Colors for terminal
-local TEXT_FG          = disp.WHITE
-local TEXT_BG          = disp.BLACK
-local LINE_NUM_FG      = disp.rgb(150, 150, 150)
-local LINE_NUM_BG      = disp.rgb(40, 40, 40)
-local SCROLLBAR_BG     = disp.rgb(80, 80, 80)
-local SCROLLBAR_THUMB  = disp.rgb(150, 150, 150)
+fileio.fs = fs
 
--- Create terminal with scrollback
-local term = pc.terminal.new(TERM_COLS, TERM_ROWS, 5000)
+-- ── Screen ───────────────────────────────────────────────────────────────────
+-- Header 0-20 (ui.drawHeader), 23 terminal rows of 12 px from 21, the footer
+-- bar 302-319 (the same bar ui.drawFooter draws).
 
--- Font state (only scientifica fonts available in terminal)
-local current_font = 0
-local FONT_NAMES = { [0]="scientifica", [1]="scientifica_bold" }
+local COLS, ROWS = 53, 23
+local TOP = 21
+local FOOT_Y = 302
+local TERM_END = TOP + ROWS * 12
 
--- ── Large-file pager constants ────────────────────────────────────────────────
-local LARGE_FILE_THRESHOLD = 32768  -- 32 KB
-local INDEX_STRIDE         = 64     -- record a byte offset every N lines
+local C_BAR    = disp.rgb(20, 20, 60)
+local C_BORDER = disp.rgb(60, 60, 100)
+local C_TEXT   = disp.WHITE
+local C_DIM    = disp.rgb(150, 150, 165)
+local C_ACCENT = disp.rgb(240, 200, 90)
+local C_ERR    = disp.rgb(255, 120, 110)
+local C_FIELD  = disp.rgb(8, 8, 28)
+local C_SEL    = disp.rgb(44, 78, 150)
+local C_ON     = disp.rgb(120, 220, 140)
 
--- ── State ─────────────────────────────────────────────────────────────────────
-local lines        = {""}   -- text buffer (array of strings, 1-indexed)
-local cursor_x     = 1      -- column (1-indexed)
-local cursor_y     = 1      -- line   (1-indexed)
-local scroll_y     = 0      -- top visible line (0-indexed)
-local scroll_seg   = 1      -- first visible wrap segment of the top line (1-based; >1 only with word wrap)
-local scroll_x     = 0      -- leftmost visible column (0-indexed)
-local filename     = nil    -- current file path (nil = untitled)
-local modified     = false  -- dirty flag
-local trailing_newline = true  -- file ends with '\n' (preserved on save; POSIX default for new files)
-local message      = ""
-local message_time = 0
+local MSG_MS   = 4000
+local IDLE_MS  = 520    -- just past the cursor's 500 ms blink; also the clock
 
--- Editor options
-local word_wrap       = false
-local show_line_numbers = false
-local show_help       = false
+local FONTS = { [0] = "scientifica", [1] = "scientifica_bold" }
 
--- Key repeat
-local repeat_timer = 0
-local repeat_delay = 15
-local repeat_rate  = 3
-local last_key     = 0
+local term = pc.terminal.new(COLS, ROWS, 1)
+term:setRenderBounds(TOP, FOOT_Y)
+term:setLineNumbers(false)
+term:setScrollbar(false)
+term:setScrollbarColors(disp.rgb(40, 40, 56), disp.rgb(130, 130, 150))
+term:setWordWrap(false)
+term:setCursorVisible(true)
+term:setCursorBlink(true)
+term:setColors(disp.rgb(214, 214, 214), disp.BLACK)
 
--- Idle redraw: just past the terminal cursor's 500 ms blink, so each one moves
--- the blink on, and it refreshes the header's clock and battery too.
-local IDLE_REDRAW_MS = 520
-local MESSAGE_MS     = 3000  -- how long the footer shows a message
-local last_draw_ms   = 0
+local ed      -- the Editor
+local cur_font = -1
 
--- ── Large-file pager state ────────────────────────────────────────────────────
-local large_file        = false
-local large_total_lines = 0
-local line_index        = {}
-local view_cache        = {}
-local view_cache_scroll = -1
+local function now() return sys.getTimeMs() end
 
--- ── Unicode Sanitization ──────────────────────────────────────────────────────
-local function sanitize_text(s)
-    if not s then return nil end
-    s = s:gsub("\226\128\152", "'")  -- smart quote
-    s = s:gsub("\226\128\153", "'")  -- smart quote
-    s = s:gsub("\226\128\156", '"')  -- smart quote
-    s = s:gsub("\226\128\157", '"')  -- smart quote
-    s = s:gsub("\226\128\147", "-")  -- en dash
-    s = s:gsub("\226\128\148", "-")  -- em dash
-    s = s:gsub("\194\160", " ")      -- non-breaking space
-    s = s:gsub("\226\128\166", "...") -- ellipsis
-    s = s:gsub("\226\128\168", " ")  -- line separator
-    s = s:gsub("\226\128\169", " ")  -- paragraph separator
-    return s
-end
+-- ── Drawing ──────────────────────────────────────────────────────────────────
 
--- ── Large-file helpers ────────────────────────────────────────────────────────
-local function total_lines()
-    return large_file and large_total_lines or #lines
-end
-
-local function get_line(idx)
-    if large_file then
-        return view_cache[idx - scroll_y] or ""
+local function apply_font()
+    local f = ed.settings.font
+    if f ~= cur_font then
+        term:setFont(FONTS[f] or FONTS[0])
+        cur_font = f
     end
-    return lines[idx] or ""
 end
 
-local function update_view_cache()
-    if not large_file then return end
-    if view_cache_scroll == scroll_y then return end
-
-    local top_line = scroll_y + 1
-    local base_k = math.floor((top_line - 1) / INDEX_STRIDE) + 1
-    if base_k > #line_index then base_k = #line_index end
-
-    local base_line   = (base_k - 1) * INDEX_STRIDE + 1
-    local base_offset = line_index[base_k] or 0
-    local skip        = top_line - base_line
-
-    local handle = fs.open(filename, "r")
-    if not handle then return end
-    fs.seek(handle, base_offset)
-
-    local new_cache   = {}
-    local parts       = {}
-    local lines_skipped = 0
-    local collecting  = (skip == 0)
-
-    while #new_cache < TEXT_ROWS do
-        local chunk = fs.read(handle, 512)
-        if not chunk then
-            if collecting then
-                new_cache[#new_cache + 1] = sanitize_text(table.concat(parts))
-            end
-            break
-        end
-
-        local pos = 1
-        while pos <= #chunk do
-            local nl = chunk:find('\n', pos, true)
-            if collecting then
-                if nl then
-                    parts[#parts + 1] = chunk:sub(pos, nl - 1)
-                    new_cache[#new_cache + 1] = sanitize_text(table.concat(parts))
-                    parts = {}
-                    if #new_cache >= TEXT_ROWS then break end
-                    pos = nl + 1
-                else
-                    parts[#parts + 1] = chunk:sub(pos)
-                    pos = #chunk + 1
-                end
-            else
-                if nl then
-                    lines_skipped = lines_skipped + 1
-                    if lines_skipped >= skip then collecting = true end
-                    pos = nl + 1
-                else
-                    pos = #chunk + 1
-                end
-            end
-        end
-
-        if #new_cache >= TEXT_ROWS then break end
-    end
-
-    fs.close(handle)
-    view_cache       = new_cache
-    view_cache_scroll = scroll_y
-end
-
--- ── Word Jumping ───────────────────────────────────────────────────────────────
-local function next_word_boundary(line, col)
-    local line_len = #line
-    if col > line_len then return col end
-    
-    -- Skip current word (non-whitespace)
-    while col <= line_len and line:sub(col, col):match("%S") do
-        col = col + 1
-    end
-    -- Skip whitespace
-    while col <= line_len and line:sub(col, col):match("%s") do
-        col = col + 1
-    end
-    return col
-end
-
-local function prev_word_boundary(line, col)
-    if col <= 1 then return 1 end
-    col = col - 1
-    
-    -- Skip whitespace
-    while col > 1 and line:sub(col, col):match("%s") do
-        col = col - 1
-    end
-    -- Skip current word (non-whitespace)
-    while col > 1 and line:sub(col, col):match("%S") do
-        col = col - 1
-    end
-    return col
-end
-
--- ── Word wrap layout (mirrors src/os/text_wrap.c) ─────────────────────────────
--- Word wrap is done entirely editor-side: the terminal's own word wrap must
--- stay OFF. Writing 23 full-length logical lines with terminal wrap on
--- overflows the 23-row cell buffer (putChar auto-wraps long lines onto extra
--- rows and scrolls the top of the buffer into scrollback).
-
-local WRAP_BREAK = { [" "]=true, ["\t"]=true, ["-"]=true, [","]=true, ["."]=true,
-                     [";"]=true, [":"]=true, ["!"]=true, ["?"]=true, [")"]=true,
-                     ["]"]=true, ["}"]=true }
-
--- Returns array of 0-based char offsets where each visual row of `line` starts.
-local function wrap_segments(line, max_cols)
-    local len = #line
-    if len <= max_cols then return { 0 } end
-    local segs = {}
-    local pos = 0
-    while pos < len do
-        segs[#segs + 1] = pos
-        local remaining = len - pos
-        if remaining <= max_cols then break end
-        -- Prefer breaking after space/punctuation within the last 20 columns
-        local brk = max_cols
-        local search_end = max_cols - 20
-        if search_end < 1 then search_end = 1 end
-        for i = max_cols, search_end, -1 do
-            if WRAP_BREAK[line:sub(pos + i, pos + i)] then brk = i; break end
-        end
-        pos = pos + brk
-    end
-    return segs
-end
-
-local function line_seg_starts(idx, content_cols)
-    if not word_wrap then return { 0 } end
-    return wrap_segments(get_line(idx), content_cols)
-end
-
--- Returns the 1-based segment index and 0-based column of the cursor within
--- its line's segments.
-local function cursor_segment(segs, line_len, max_cols)
-    local c = cursor_x - 1  -- 0-based; may equal line_len (end of line)
-    for s = 1, #segs do
-        local seg_end = (s < #segs) and segs[s + 1] or line_len
-        if c < seg_end or s == #segs then
-            local col = c - segs[s]
-            -- Cursor exactly past the end of a full segment: keep it on the
-            -- last cell rather than spilling onto a phantom row.
-            if col >= max_cols then col = max_cols - 1 end
-            return s, col
+local function put_rows(rows)
+    term:clear()
+    for r = 1, #rows do
+        if rows[r] ~= "" then
+            term:setCursor(0, r - 1)
+            term:write(rows[r])
         end
     end
-    return 1, 0
 end
 
--- Keep the cursor inside the window, scrolling by visual rows.
--- Maintains the (scroll_y, scroll_seg) anchor. Word-wrap mode only.
-local function scroll_to_cursor_wrapped(content_cols)
-    local cline = get_line(cursor_y)
-    local csegs = wrap_segments(cline, content_cols)
-    local cseg = cursor_segment(csegs, #cline, content_cols)
+local function draw_header(title)
+    if not title then
+        local d = ed.doc
+        local name = ed:doc_name(d)
+        local flag = d.readonly and " [RO]" or (d.buf:modified() and " [+]" or "")
+        local pre = #ed.docs > 1 and string.format("%d/%d ", ed:doc_index(d) or 1, #ed.docs) or ""
+        local room = 34 - #pre - #flag
+        if #name > room then name = name:sub(1, room - 2) .. ".." end
+        title = pre .. name .. flag
+    end
+    ui.drawHeader(title)
+end
 
-    -- Clamp anchor to a valid position
-    if scroll_y > total_lines() - 1 then scroll_y = total_lines() - 1 end
-    if scroll_y < 0 then scroll_y = 0 end
-    local asegs = line_seg_starts(scroll_y + 1, content_cols)
-    if scroll_seg > #asegs then scroll_seg = #asegs end
-    if scroll_seg < 1 then scroll_seg = 1 end
+local function draw_doc(show_cursor)
+    apply_font()
+    local d = ed.doc
+    local rows, cx, cy = View.render(ed)
+    local _, _, _, sb = ed:geometry()
+    term:setScrollbar(sb > 0)
+    if sb > 0 then term:setScrollInfo(d.buf:count(), d.top_y - 1) end
+    put_rows(rows)
+    if show_cursor and cy then
+        term:setCursorVisible(true)
+        term:setCursor(cx, cy)
+    else
+        term:setCursorVisible(false)
+    end
+    term:render()
+    disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+end
 
-    -- Cursor above the anchor: snap the anchor up to the cursor
-    if (cursor_y - 1 < scroll_y) or
-       (cursor_y - 1 == scroll_y and cseg < scroll_seg) then
-        scroll_y = cursor_y - 1
-        scroll_seg = cseg
-        if large_file then update_view_cache() end
+local function bar()
+    disp.fillRect(0, FOOT_Y, 320, 18, C_BAR)
+    disp.fillRect(0, FOOT_Y, 320, 1, C_BORDER)
+end
+
+local TY = FOOT_Y + 5   -- text baseline row in the bar
+
+local function fit(s, chars)
+    if #s <= chars then return s end
+    if chars < 3 then return s:sub(1, chars) end
+    return s:sub(1, chars - 2) .. ".."
+end
+
+local function draw_status()
+    bar()
+    local d = ed.doc
+    local col = tu.col_of(d.buf:line(d.cy), d.cx, ed.settings.tab_width) + 1
+    local right = string.format("%d:%d", d.cy, col)
+    local n = d.buf:count()
+    if n > ROWS then right = right .. string.format(" %d%%", (d.cy * 100) // n) end
+    local rw = disp.textWidth(right)
+    disp.drawText(320 - 6 - rw, TY, right, C_DIM, C_BAR)
+    local room = (320 - 6 - rw - 12) // 6
+    if ed.msg and now() - ed.msg_time < MSG_MS then
+        disp.drawText(6, TY, fit(ed.msg, room), ed.msg_err and C_ERR or C_TEXT, C_BAR)
         return
     end
-
-    -- Count visual rows from the anchor to the cursor (inclusive)
-    local rows = 0
-    for l = scroll_y + 1, cursor_y do
-        local from_seg = (l == scroll_y + 1) and scroll_seg or 1
-        local to_seg = (l == cursor_y) and cseg or #line_seg_starts(l, content_cols)
-        rows = rows + (to_seg - from_seg + 1)
-    end
-
-    -- Advance the anchor one visual row at a time until the cursor fits
-    while rows > TEXT_ROWS do
-        local nsegs = #line_seg_starts(scroll_y + 1, content_cols)
-        if scroll_seg < nsegs then
-            scroll_seg = scroll_seg + 1
-        else
-            scroll_y = scroll_y + 1
-            scroll_seg = 1
-            if large_file then update_view_cache() end
-        end
-        rows = rows - 1
+    local parts = { d.lang.name }
+    if d.crlf then parts[#parts + 1] = "CRLF" end
+    if d.my and d.sticky then parts[#parts + 1] = "MARK" end
+    if ed.overwrite then parts[#parts + 1] = "OVR" end
+    if d.readonly then parts[#parts + 1] = "RO" end
+    local left = table.concat(parts, " ")
+    disp.drawText(6, TY, fit(left, room), C_ACCENT, C_BAR)
+    local hint = "F1 help"
+    local x = 6 + disp.textWidth(fit(left, room)) + 12
+    if x + disp.textWidth(hint) < 320 - 6 - rw - 6 then
+        disp.drawText(x, TY, hint, C_DIM, C_BAR)
     end
 end
 
--- ── File operations ───────────────────────────────────────────────────────────
-local function reset_large_file_state()
-    large_file        = false
-    large_total_lines = 0
-    line_index        = {}
-    view_cache        = {}
-    view_cache_scroll = -1
-end
-
-local function new_buffer()
-    reset_large_file_state()
-    lines = {""}
-    cursor_x = 1; cursor_y = 1; scroll_y = 0; scroll_seg = 1; scroll_x = 0
-    filename = nil; modified = false
-    trailing_newline = true
-    message = "[New File]  Ctrl+S to save"
-    message_time = sys.getTimeMs()
-end
-
-local function load_large_file(path)
-    term:clear()
-    term:setCursor(0, TERM_ROWS // 2)
-    term:write("Scanning: " .. path)
-    term:render()
+local function draw_editor()
+    draw_header()
+    draw_doc(true)
+    draw_status()
     disp.flush()
+end
 
-    line_index = {0}
+-- ── Keys ─────────────────────────────────────────────────────────────────────
+-- Event keycodes (src/drivers/keyboard.h) to key names. Under Shift the
+-- keyboard sends other codes for some keys (Shift+Tab is Home, Shift+Del End,
+-- Shift+Up/Down PgUp/PgDn, Shift+Enter Insert, Shift+F1-F4 F6-F9) and nothing
+-- for Shift+Left/Right; the simulator sends the plain key with Shift held,
+-- folded here to the same names.
 
-    local handle = fs.open(path, "r")
-    if not handle then
-        message      = "Error: Cannot open " .. path
-        message_time = sys.getTimeMs()
-        return false
+local KEYS = {
+    [0xB5] = "up", [0xB6] = "down", [0xB4] = "left", [0xB7] = "right",
+    [0x0A] = "enter", [0x0D] = "enter", [0xB1] = "esc", [0x08] = "bksp",
+    [0x09] = "tab", [0xD4] = "del", [0xD1] = "insert", [0xD2] = "home",
+    [0xD5] = "end", [0xD6] = "pgup", [0xD7] = "pgdn",
+    [0x81] = "f1", [0x82] = "f2", [0x83] = "f3", [0x84] = "f4", [0x85] = "f5",
+    [0x86] = "f6", [0x87] = "f7", [0x88] = "f8", [0x89] = "f9",
+}
+local SHIFTED = { tab = "home", del = "end", up = "pgup", down = "pgdn",
+    enter = "insert", f1 = "f6", f2 = "f7", f3 = "f8", f4 = "f9" }
+local SHIFT_CODE = { home = true, ["end"] = true, pgup = true, pgdn = true,
+    insert = true, f6 = true, f7 = true, f8 = true, f9 = true }
+local NO_REPEAT = { esc = true, insert = true, f1 = true, f2 = true, f3 = true,
+    f4 = true, f5 = true, f6 = true, f7 = true, f8 = true, f9 = true }
+
+local BTN_CTRL, BTN_ALT, BTN_SHIFT = input.BTN_CTRL, input.BTN_ALT, input.BTN_SHIFT
+
+-- Event -> key name (and the char for "char"), or nil.
+local function translate(ev)
+    local mods = ev.mods or 0
+    local ctrl = mods & BTN_CTRL ~= 0
+    local alt = mods & BTN_ALT ~= 0
+    local shift = mods & BTN_SHIFT ~= 0
+    local key = ev.key or 0
+    if ev.type == "down" then
+        local name = KEYS[key]
+        if not name then return nil end
+        if ev["repeat"] and NO_REPEAT[name] then return nil end
+        local shifted = SHIFT_CODE[name]
+        if shift and SHIFTED[name] then name = SHIFTED[name]; shifted = true end
+        local prefix = (ctrl and "C-" or "") .. (alt and "A-" or "")
+        if shift and not shifted then prefix = prefix .. "S-" end
+        return prefix .. name
+    elseif ev.type == "char" then
+        if key < 0x20 or key > 0x7E then return nil end
+        if ctrl or alt then
+            local c = string.char(key)
+            local name = (ctrl and "C-" or "") .. (alt and "A-" or "")
+            if shift and c:match("%a") then name = name .. "S-" end
+            if key == 0x20 then return name .. "space" end
+            return name .. c:lower()
+        end
+        return "char", ev.char
     end
+    return nil
+end
 
-    local line_count  = 0
-    local byte_offset = 0
-
+-- Read the keys that arrived. Returns a list of {name, ch}.
+local function read_keys()
+    input.update()
+    local out = {}
     while true do
-        local chunk = fs.read(handle, 512)
-        if not chunk then break end
-        sys.sleep(0)
-
-        local pos = 1
-        while pos <= #chunk do
-            local nl = chunk:find('\n', pos, true)
-            if not nl then break end
-            line_count = line_count + 1
-            if line_count % INDEX_STRIDE == 0 then
-                line_index[#line_index + 1] = byte_offset + nl
-            end
-            pos = nl + 1
-        end
-        byte_offset = byte_offset + #chunk
+        local ev = input.pollEvent()
+        if not ev then break end
+        local name, ch = translate(ev)
+        if name then out[#out + 1] = { name, ch } end
     end
-
-    fs.close(handle)
-
-    large_total_lines = line_count + 1
-    large_file        = true
-    lines             = {""}
-    cursor_x = 1; cursor_y = 1; scroll_y = 0; scroll_seg = 1; scroll_x = 0
-    filename = path
-    modified = false
-    view_cache        = {}
-    view_cache_scroll = -1
-
-    message      = string.format("Read-only  %d lines", large_total_lines)
-    message_time = sys.getTimeMs()
-    return true
+    return out
 end
 
-local function load_file(path)
-    reset_large_file_state()
-
-    if not fs.exists(path) then
-        lines = {""}
-        cursor_x = 1; cursor_y = 1; scroll_y = 0; scroll_seg = 1; scroll_x = 0
-        filename = path
-        modified = false
-        message = "[New File]"
-        message_time = sys.getTimeMs()
-        return true
-    end
-
-    local size = fs.size(path)
-    if size and size > LARGE_FILE_THRESHOLD then
-        return load_large_file(path)
-    end
-
-    local handle = fs.open(path, "r")
-    if not handle then
-        message = "Error: Cannot open file"
-        message_time = sys.getTimeMs()
-        return false
-    end
-
-    lines = {}
-    local pending = ""  -- partial line carried across chunk boundaries
+-- Wait for keys, redrawing with draw() now and then (the cursor blink).
+local function wait_keys(draw)
+    local last = 0
     while true do
-        local chunk = fs.read(handle, 512)
-        if not chunk or #chunk == 0 then break end
-        sys.sleep(0)
-
-        chunk = pending .. chunk
-        local start = 1
-        while true do
-            local nl = chunk:find('\n', start, true)
-            if not nl then break end
-            lines[#lines + 1] = sanitize_text(chunk:sub(start, nl - 1))
-            start = nl + 1
-        end
-        pending = chunk:sub(start)
-    end
-
-    fs.close(handle)
-
-    if pending ~= "" then
-        lines[#lines + 1] = sanitize_text(pending)
-        trailing_newline = false
-    else
-        trailing_newline = #lines > 0
-    end
-    if #lines == 0 then lines = {""} end
-
-    cursor_x = 1; cursor_y = 1; scroll_y = 0; scroll_seg = 1; scroll_x = 0
-    filename = path
-    modified = false
-    message = "Loaded " .. path
-    message_time = sys.getTimeMs()
-    return true
-end
-
-local function save_file()
-    if large_file then
-        message = "Read-only: cannot save large file"
-        message_time = sys.getTimeMs()
-        return false
-    end
-
-    if not filename then
-        local name = ui.textInputSimple("Save As (filename):", "")
-        if not name or name == "" then
-            message = "Save cancelled."
-            message_time = sys.getTimeMs()
-            return false
-        end
-        filename = fs.appPath(name)
-    end
-
-    local handle = fs.open(filename, "w")
-    if not handle then
-        message = "Error: Cannot write " .. filename
-        message_time = sys.getTimeMs()
-        return false
-    end
-
-    local empty_buffer = (#lines == 1 and lines[1] == "")
-    for i = 1, #lines do
-        fs.write(handle, lines[i])
-        if i < #lines or (trailing_newline and not empty_buffer) then
-            fs.write(handle, '\n')
-        end
-    end
-
-    fs.close(handle)
-    modified = false
-    message = "Saved " .. filename
-    message_time = sys.getTimeMs()
-    return true
-end
-
--- ── Input helpers ─────────────────────────────────────────────────────────────
-local function clamp_cursor()
-    local tl = total_lines()
-    if cursor_y < 1  then cursor_y = 1  end
-    if cursor_y > tl then cursor_y = tl end
-
-    local line_len = #get_line(cursor_y)
-    if cursor_x < 1            then cursor_x = 1 end
-    if cursor_x > line_len + 1 then cursor_x = line_len + 1 end
-
-    local content_cols = term:getContentCols()
-
-    if word_wrap then
-        scroll_x = 0
-        scroll_to_cursor_wrapped(content_cols)
-    else
-        scroll_seg = 1
-
-        -- Vertical: line-based window
-        if cursor_y - 1 < scroll_y then
-            scroll_y = cursor_y - 1
-        end
-        if cursor_y - 1 >= scroll_y + TEXT_ROWS then
-            scroll_y = cursor_y - TEXT_ROWS
-        end
-        if scroll_y < 0 then scroll_y = 0 end
-
-        -- Horizontal scrolling
-        if cursor_x - 1 >= scroll_x + content_cols then
-            scroll_x = cursor_x - content_cols
-        end
-        if cursor_x - 1 < scroll_x then
-            scroll_x = cursor_x - 1
-        end
-    end
-end
-
-local function move_cursor(dx, dy)
-    if dy ~= 0 then
-        cursor_y = cursor_y + dy
-        clamp_cursor()
-    elseif dx ~= 0 then
-        cursor_x = cursor_x + dx
-        
-        local current_len
-        if large_file then
-            local ln = get_line(cursor_y)
-            current_len = ln and #ln or 0
-        else
-            current_len = #lines[cursor_y]
-        end
-        
-        local total = total_lines()
-        
-        if cursor_x < 1 and cursor_y > 1 then
-            cursor_y = cursor_y - 1
-            if large_file then
-                update_view_cache()
-                local ln = get_line(cursor_y)
-                cursor_x = (ln and #ln or 0) + 1
-            else
-                cursor_x = #lines[cursor_y] + 1
-            end
-        elseif cursor_x > current_len + 1 and cursor_y < total then
-            cursor_y = cursor_y + 1
-            cursor_x = 1
-        end
-        clamp_cursor()
-    end
-end
-
-local function insert_char(ch)
-    local line   = lines[cursor_y]
-    local before = line:sub(1, cursor_x - 1)
-    local after  = line:sub(cursor_x)
-    lines[cursor_y] = before .. ch .. after
-    cursor_x = cursor_x + 1
-    modified = true
-end
-
-local function delete_char()
-    local line = lines[cursor_y]
-    if cursor_x <= #line then
-        lines[cursor_y] = line:sub(1, cursor_x - 1) .. line:sub(cursor_x + 1)
-        modified = true
-    elseif cursor_y < #lines then
-        lines[cursor_y] = line .. lines[cursor_y + 1]
-        table.remove(lines, cursor_y + 1)
-        modified = true
-    end
-end
-
-local function backspace()
-    if cursor_x > 1 then
-        local line = lines[cursor_y]
-        lines[cursor_y] = line:sub(1, cursor_x - 2) .. line:sub(cursor_x)
-        cursor_x = cursor_x - 1
-        modified = true
-    elseif cursor_y > 1 then
-        local prev_len = #lines[cursor_y - 1]
-        lines[cursor_y - 1] = lines[cursor_y - 1] .. lines[cursor_y]
-        table.remove(lines, cursor_y)
-        cursor_y = cursor_y - 1
-        cursor_x = prev_len + 1
-        modified = true
-        clamp_cursor()
-    end
-end
-
-local function insert_newline()
-    local line   = lines[cursor_y]
-    local before = line:sub(1, cursor_x - 1)
-    local after  = line:sub(cursor_x)
-    lines[cursor_y] = before
-    table.insert(lines, cursor_y + 1, after)
-    cursor_y = cursor_y + 1
-    cursor_x = 1
-    modified = true
-    clamp_cursor()
-end
-
--- ── Rendering ─────────────────────────────────────────────────────────────────
-local function redraw_screen()
-    term:clear()
-
-    local tl = total_lines()
-    local content_cols = term:getContentCols()
-
-    if show_line_numbers then
-        term:setLineNumberStart(scroll_y + 1)
-    end
-
-    if word_wrap then
-        -- Editor-side word wrap: write exactly one wrap segment per terminal
-        -- row so the 23-row cell buffer can never overflow. A row that
-        -- continues on the next row is padded to the full terminal width so
-        -- the next write auto-wraps via putChar, which marks the terminal's
-        -- continuation flag (keeps the line-number gutter blank on
-        -- continuation rows).
-        local row = 0
-        local l = scroll_y + 1
-        local seg_i = scroll_seg
-        local cursor_row, cursor_col = nil, 0
-
-        while row < TEXT_ROWS and l <= tl do
-            local line = get_line(l)
-            local segs = wrap_segments(line, content_cols)
-            if seg_i > #segs then seg_i = #segs end
-
-            local seg_start = segs[seg_i]
-            local seg_end = (seg_i < #segs) and segs[seg_i + 1] or #line
-            local text = line:sub(seg_start + 1, seg_end)
-            term:write(text)
-
-            if l == cursor_y then
-                local cseg, ccol = cursor_segment(segs, #line, content_cols)
-                if cseg == seg_i then
-                    cursor_row, cursor_col = row, ccol
-                end
-            end
-
-            local more_segs = seg_i < #segs
-            if row < TEXT_ROWS - 1 then
-                if more_segs then
-                    term:write(string.rep(" ", TERM_COLS - #text))
-                else
-                    term:write("\n")
-                end
-            end
-
-            if more_segs then
-                seg_i = seg_i + 1
-            else
-                l = l + 1
-                seg_i = 1
-            end
-            row = row + 1
-        end
-
-        term:setCursor(cursor_col, cursor_row or 0)
-    else
-        -- Horizontal window, one logical line per row
-        for i = 1, TEXT_ROWS do
-            local line_idx = scroll_y + i
-            if line_idx <= tl then
-                local line = get_line(line_idx)
-                term:write(line:sub(scroll_x + 1, scroll_x + content_cols))
-            end
-            if i < TEXT_ROWS then
-                term:write("\n")
-            end
-        end
-        term:setCursor(cursor_x - 1 - scroll_x, cursor_y - scroll_y - 1)
-    end
-
-    -- Update scrollbar position
-    if show_line_numbers or tl > TEXT_ROWS then
-        term:setScrollInfo(tl, scroll_y)
-    end
-
-    -- Render to display
-    term:render()
-end
-
-local function draw_status_bar()
-    local fn = filename or "[Untitled]"
-    local suffix
-    if large_file then
-        suffix = " [R/O]"
-    elseif modified then
-        suffix = " [+]"
-    else
-        suffix = ""
-    end
-    ui.drawHeader(fn .. suffix)
-end
-
-local function draw_command_bar()
-    local pos = string.format("L%d C%d", cursor_y, cursor_x)
-
-    if message ~= "" and sys.getTimeMs() - message_time < MESSAGE_MS then
-        ui.drawFooter(message, pos)
-    elseif large_file then
-        ui.drawFooter("Read-only  F1:Help", pos)
-    else
-        ui.drawFooter("F1: Help", pos)
-    end
-end
-
-local function draw_help_overlay()
-    -- Use terminal to draw help text
-    local help_text = [[
-=== EDITOR HELP ===
-
-File Operations:
-  Ctrl+S  Save file
-  Ctrl+Q  Quit
-  Ctrl+O  Open file
-  Ctrl+N  New file
-
-Editing:
-  Ctrl+K  Delete current line
-  Arrows  Move cursor
-  Ctrl+Left/Right  Word jump
-  Ctrl+Up/Dn Page Up/Dn
-  Enter   New line
-  Bksp    Delete char
-
-View Options:
-  F2      Toggle word wrap
-  F3      Toggle line numbers
-  F4      Cycle font
-
-Press F1 or Esc to close
-]]
-    
-    disp.fillRect(10, 40, 300, 240, disp.rgb(20, 20, 40))
-    disp.drawRect(10, 40, 300, 240, disp.YELLOW)
-    
-    local y = 50
-    for line in help_text:gmatch("([^\n]*)\n?") do
-        if line ~= "" then
-            disp.drawText(20, y, line, disp.WHITE, disp.rgb(20, 20, 40))
-            y = y + 12
-        end
-    end
-end
-
--- ── Main loop ─────────────────────────────────────────────────────────────────
-local function main()
-    -- Load saved font preference
-    current_font = tonumber(pc.sysconfig.get("editor_font")) or 0
-    if current_font < 0 or current_font > 1 then current_font = 0 end
-    term:setFont(FONT_NAMES[current_font])
-    
-    -- Setup terminal features
-    term:setRenderBounds(21, 302)  -- below ui.drawHeader's 21 rows, above the footer
-    term:setLineNumbers(false)
-    term:setLineNumberColors(LINE_NUM_FG, LINE_NUM_BG)
-    term:setScrollbar(false)
-    term:setScrollbarColors(SCROLLBAR_BG, SCROLLBAR_THUMB)
-    term:setCursorVisible(true)
-    term:setCursorBlink(true)
-    -- Word wrap is implemented editor-side (see wrap_segments); the terminal's
-    -- own wrap must stay off or long lines overflow the cell buffer.
-    term:setWordWrap(false)
-
-    -- On startup, browse for a file
-    local startup_file = fs.browse()
-    if startup_file then
-        load_file(startup_file)
-    else
-        new_buffer()
-    end
-
-    -- System menu items
-    sys.addMenuItem("Save & Quit", function()
-        if save_file() then sys.exit() end
-    end)
-    sys.addMenuItem("Quit without saving", function()
-        sys.exit()
-    end)
-
-    while true do
-        update_view_cache()
-
-        input.update()
-        local pressed = input.getButtonsPressed()
-        local held    = input.getButtons()
-        local char    = input.getChar()
-
-        -- Key repeat
-        if held ~= 0 and held == last_key then
-            repeat_timer = repeat_timer + 1
-        else
-            repeat_timer = 0
-            last_key = held
-        end
-        local do_repeat = repeat_timer > repeat_delay and
-                          (repeat_timer - repeat_delay) % repeat_rate == 0
-
-        -- F1 = Toggle help overlay
-        if pressed & input.BTN_F1 ~= 0 then
-            show_help = not show_help
-        end
-
-        -- F2 = Toggle word wrap (editor-side layout)
-        if pressed & input.BTN_F2 ~= 0 then
-            word_wrap = not word_wrap
-            scroll_x = 0
-            scroll_seg = 1
-            message = "Word wrap " .. (word_wrap and "enabled" or "disabled")
-            message_time = sys.getTimeMs()
-        end
-
-        -- F3 = Toggle line numbers
-        if pressed & input.BTN_F3 ~= 0 then
-            show_line_numbers = not show_line_numbers
-            term:setLineNumbers(show_line_numbers)
-            term:markAllDirty()
-            message = "Line numbers " .. (show_line_numbers and "enabled" or "disabled")
-            message_time = sys.getTimeMs()
-        end
-
-        -- F4 = Cycle font
-        if pressed & input.BTN_F4 ~= 0 then
-            current_font = (current_font + 1) % 2
-            term:setFont(FONT_NAMES[current_font])
-            term:markAllDirty()
-            pc.sysconfig.set("editor_font", tostring(current_font))
-            pc.sysconfig.save()
-            message = "Font: " .. FONT_NAMES[current_font]
-            message_time = sys.getTimeMs()
-        end
-
-        -- Esc = quit or close help
-        if pressed & input.BTN_ESC ~= 0 then
-            if show_help then
-                show_help = false
-            elseif modified then
-                local choice = ui.confirm("Save changes before exiting?")
-                if choice then
-                    if save_file() then
-                        return
-                    end
-                else
-                    return
-                end
-            else
-                return
-            end
-        end
-
-        -- Ctrl+<letter> shortcuts
-        if held & input.BTN_CTRL ~= 0 and char then
-            local lower = char:lower()
-            -- Physical Ctrl+letter arrives as a control byte (0x01-0x1A);
-            -- normalize it back to the letter so both forms work.
-            local b = string.byte(char)
-            if b >= 1 and b <= 26 then
-                lower = string.char(b + 96)
-            end
-
-            -- Ctrl+S = Save
-            if lower == 's' then
-                save_file()
-
-            -- Ctrl+Q = Quit
-            elseif lower == 'q' then
-                if modified then
-                    local choice = ui.confirm("Save changes before exiting?")
-                    if choice then
-                        if save_file() then
-                            return
-                        end
-                    else
-                        return
-                    end
-                else
-                    return
-                end
-
-            -- Ctrl+O = Open (with confirmation dialog)
-            elseif lower == 'o' then
-                if modified then
-                    local choice = ui.confirm("Save changes before opening?")
-                    if choice then
-                        if save_file() then
-                            local path = fs.browse()
-                            if path then load_file(path) end
-                        end
-                    else
-                        -- User chose to discard changes
-                        local path = fs.browse()
-                        if path then load_file(path) end
-                    end
-                else
-                    local path = fs.browse()
-                    if path then load_file(path) end
-                end
-
-            -- Ctrl+N = New empty buffer
-            elseif lower == 'n' then
-                if modified and not large_file then
-                    local choice = ui.confirm("Save changes before creating new file?")
-                    if choice then
-                        if save_file() then new_buffer() end
-                    else
-                        new_buffer()
-                    end
-                else
-                    new_buffer()
-                end
-
-            -- Ctrl+K = Delete current line
-            elseif lower == 'k' and not large_file then
-                if cursor_y <= #lines then
-                    table.remove(lines, cursor_y)
-                    if #lines == 0 then lines = {""} end
-                    if cursor_y > #lines then cursor_y = #lines end
-                    cursor_x = 1
-                    modified = true
-                    clamp_cursor()
-                end
-            end
-        end
-
-        -- Navigation with word jumping
-        if (pressed & input.BTN_UP    ~= 0) or (do_repeat and held & input.BTN_UP    ~= 0) then
-            if held & input.BTN_CTRL ~= 0 then
-                move_cursor(0, -TEXT_ROWS)
-            else
-                move_cursor(0, -1)
-            end
-        end
-        if (pressed & input.BTN_DOWN  ~= 0) or (do_repeat and held & input.BTN_DOWN  ~= 0) then
-            if held & input.BTN_CTRL ~= 0 then
-                move_cursor(0, TEXT_ROWS)
-            else
-                -- If on last line, go to end of line instead of moving down
-                local total = total_lines()
-                if cursor_y == total then
-                    local line = get_line(cursor_y)
-                    cursor_x = (line and #line or 0) + 1
-                else
-                    move_cursor(0, 1)
-                end
-            end
-        end
-        
-        -- Left arrow with word jumping
-        if (pressed & input.BTN_LEFT  ~= 0) or (do_repeat and held & input.BTN_LEFT  ~= 0) then
-            if held & input.BTN_CTRL ~= 0 then
-                -- Word jump left
-                local line = get_line(cursor_y)
-                cursor_x = prev_word_boundary(line, cursor_x)
-                clamp_cursor()
-            else
-                move_cursor(-1, 0)
-            end
-        end
-        
-        -- Right arrow with word jumping
-        if (pressed & input.BTN_RIGHT ~= 0) or (do_repeat and held & input.BTN_RIGHT ~= 0) then
-            if held & input.BTN_CTRL ~= 0 then
-                -- Word jump right
-                local line = get_line(cursor_y)
-                cursor_x = next_word_boundary(line, cursor_x)
-                clamp_cursor()
-            else
-                move_cursor(1, 0)
-            end
-        end
-
-        -- Fn = Home (go to start of line)
-        if pressed & input.BTN_FN ~= 0 then
-            cursor_x = 1
-        end
-
-        -- Tab = Page Up
-        if pressed & input.BTN_TAB ~= 0 then move_cursor(0, -TEXT_ROWS) end
-
-        -- Editing (small-file mode only)
-        if not large_file then
-            if pressed & input.BTN_ENTER ~= 0 then
-                insert_newline()
-            end
-
-            if (pressed & input.BTN_BACKSPACE ~= 0) or (do_repeat and held & input.BTN_BACKSPACE ~= 0) then
-                backspace()
-            end
-
-            if pressed & input.BTN_DEL ~= 0 then
-                delete_char()
-            end
-
-            -- Insert printable characters
-            if char and char ~= "" and char ~= "\n" and (held & input.BTN_CTRL == 0) then
-                local byte = string.byte(char)
-                if byte >= 32 and byte <= 126 then
-                    insert_char(char)
-                end
-            end
-        end
-
-        clamp_cursor()
-
-        -- Refresh the pager view cache after any scroll change this frame,
-        -- so drawing never reads a stale window
-        update_view_cache()
-
-        -- Draw on input (a key held counts: its repeat is timed in frames) and
-        -- for what changes by itself; otherwise sleep rather than redraw and
-        -- flush flat out while waiting for a key.
-        local now = sys.getTimeMs()
-        if pressed ~= 0 or held ~= 0 or char or now - last_draw_ms >= IDLE_REDRAW_MS or
-           (message ~= "" and now - message_time >= MESSAGE_MS and
-            last_draw_ms - message_time < MESSAGE_MS) then
-            last_draw_ms = now
-            draw_status_bar()
-            redraw_screen()
-            draw_command_bar()
-
-            -- Draw help overlay on top if active
-            if show_help then
-                draw_help_overlay()
-            end
-
-            disp.flush()
+        local keys = read_keys()
+        if #keys > 0 then return keys end
+        local t = now()
+        if t - last >= IDLE_MS then
+            draw()
+            last = t
         else
             sys.sleep(16)
         end
     end
 end
 
--- ── Entry point ───────────────────────────────────────────────────────────────
+-- ── Prompt (one line in the bar) ─────────────────────────────────────────────
 
-main()
+local function complete_path(text)
+    local dir, prefix = text:match("^(.*/)([^/]*)$")
+    if not dir then return nil end
+    local list_dir = dir == "/" and "/" or dir:sub(1, -2)
+    local ok, entries = pcall(fs.listDir, list_dir)
+    if not ok or type(entries) ~= "table" then return nil end
+    local lp = prefix:lower()
+    local matches = {}
+    for _, e in ipairs(entries) do
+        if e.name:sub(1, #lp):lower() == lp then
+            matches[#matches + 1] = e.name .. (e.is_dir and "/" or "")
+        end
+    end
+    table.sort(matches, function(a, b) return a:lower() < b:lower() end)
+    return dir, prefix, matches
+end
+
+local function common_prefix(list)
+    local p = list[1] or ""
+    for i = 2, #list do
+        local s = list[i]
+        local n = 0
+        while n < #p and n < #s and p:sub(n + 1, n + 1):lower() == s:sub(n + 1, n + 1):lower() do
+            n = n + 1
+        end
+        p = p:sub(1, n)
+    end
+    return p
+end
+
+local function prompt(label, default, opts)
+    opts = opts or {}
+    local text = default or ""
+    local pos = #text + 1
+    local selected = opts.select and #text > 0
+    local hist = opts.history or {}
+    local hi = 0
+    local edit_text = text
+    local cycle = nil     -- path completion: { list, i, dir }
+    local note = nil
+    local toggles = opts.toggles or {}
+
+    local function draw()
+        draw_header()
+        draw_doc(false)
+        bar()
+        local x = 6
+        disp.drawText(x, TY, label, C_ACCENT, C_BAR)
+        x = x + disp.textWidth(label) + 6
+        -- toggles on the right
+        local tx = 320 - 6
+        for i = #toggles, 1, -1 do
+            local t = toggles[i]
+            local s = t.label
+            tx = tx - disp.textWidth(s)
+            disp.drawText(tx, TY, s, t.get() and C_ON or C_BORDER, C_BAR)
+            tx = tx - 6
+        end
+        if note then
+            tx = tx - disp.textWidth(note)
+            disp.drawText(tx, TY, note, C_DIM, C_BAR)
+            tx = tx - 6
+        end
+        local room = (tx - x - 4) // 6
+        if room < 4 then room = 4 end
+        local shown = tu.cells(text, 4).text
+        local ccol = tu.col_of(text, pos, 4)
+        local start = 0
+        if ccol >= room then start = ccol - room + 1 end
+        local vis = shown:sub(start + 1, start + room)
+        disp.fillRect(x - 2, FOOT_Y + 3, room * 6 + 4, 12, C_FIELD)
+        disp.drawText(x, TY, vis, C_TEXT, selected and C_SEL or C_FIELD)
+        local cxp = x + (ccol - start) * 6
+        local under = shown:sub(ccol + 1, ccol + 1)
+        if under == "" then under = " " end
+        disp.fillRect(cxp, FOOT_Y + 4, 6, 10, C_TEXT)
+        disp.drawText(cxp, TY, under, C_FIELD, C_TEXT)
+        disp.flush()
+    end
+
+    local function set(t, p)
+        text = t
+        pos = p or #t + 1
+        selected = false
+    end
+
+    draw()
+    while true do
+        local keys = wait_keys(draw)
+        for _, k in ipairs(keys) do
+            local name, ch = k[1], k[2]
+            local handled = false
+            for _, t in ipairs(toggles) do
+                for _, tk in ipairs(t.keys) do
+                    if tk == name then t.set(not t.get()); handled = true end
+                end
+            end
+            if name ~= "tab" then cycle = nil; note = nil end
+            if handled then
+                -- a toggle
+            elseif name == "enter" then
+                return text
+            elseif name == "esc" then
+                return nil
+            elseif name == "char" then
+                if selected then set("", 1) end
+                text = text:sub(1, pos - 1) .. ch .. text:sub(pos)
+                pos = pos + #ch
+            elseif name == "bksp" then
+                if selected then set("", 1)
+                elseif pos > 1 then
+                    local p = tu.prev_pos(text, pos)
+                    text = text:sub(1, p - 1) .. text:sub(pos)
+                    pos = p
+                end
+            elseif name == "del" then
+                if selected then set("", 1)
+                elseif pos <= #text then
+                    text = text:sub(1, pos - 1) .. text:sub(tu.next_pos(text, pos))
+                end
+            elseif name == "C-k" then
+                set(text:sub(1, pos - 1), pos)
+            elseif name == "left" then
+                selected = false
+                pos = tu.prev_pos(text, pos)
+            elseif name == "right" then
+                selected = false
+                pos = tu.next_pos(text, pos)
+            elseif name == "C-left" then
+                selected = false
+                pos = tu.prev_word(text, pos)
+            elseif name == "C-right" then
+                selected = false
+                pos = tu.next_word(text, pos)
+            elseif name == "home" or name == "C-a" then
+                selected = false
+                pos = 1
+            elseif name == "end" or name == "C-e" then
+                selected = false
+                pos = #text + 1
+            elseif name == "up" then
+                if hi == 0 then edit_text = text end
+                if hi < #hist then hi = hi + 1; set(hist[hi]) end
+            elseif name == "down" then
+                if hi > 0 then
+                    hi = hi - 1
+                    set(hi == 0 and edit_text or hist[hi])
+                end
+            elseif name == "C-v" or name == "C-u" then
+                local clip = (ed.clip.text or ""):match("^[^\n]*")
+                if selected then set("", 1) end
+                text = text:sub(1, pos - 1) .. clip .. text:sub(pos)
+                pos = pos + #clip
+            elseif name == "tab" and opts.complete == "path" then
+                if cycle then
+                    cycle.i = cycle.i % #cycle.list + 1
+                    set(cycle.dir .. cycle.list[cycle.i])
+                    note = cycle.i .. "/" .. #cycle.list
+                else
+                    local p = ed:resolve(text) or text
+                    if text:sub(-1) == "/" and p:sub(-1) ~= "/" then p = p .. "/" end
+                    local dir, prefix, matches = complete_path(p)
+                    if dir and #matches == 1 then
+                        set(dir .. matches[1])
+                    elseif dir and #matches > 1 then
+                        local cp = common_prefix(matches)
+                        if #cp > #prefix then
+                            set(dir .. cp)
+                            note = #matches .. " matches"
+                        else
+                            cycle = { list = matches, i = 1, dir = dir }
+                            set(dir .. matches[1])
+                            note = "1/" .. #matches
+                        end
+                    else
+                        note = "no match"
+                    end
+                end
+            end
+        end
+        draw()
+    end
+end
+
+-- ── Ask (a choice in the bar) ────────────────────────────────────────────────
+
+local function ask(question, choices)
+    local function draw()
+        draw_header()
+        draw_doc(false)
+        bar()
+        local x = 6
+        disp.drawText(x, TY, question, C_ACCENT, C_BAR)
+        x = x + disp.textWidth(question) + 8
+        for _, c in ipairs(choices) do
+            local k, label = c[1]:upper(), c[2]
+            if x + disp.textWidth(k .. " " .. label) > 318 then
+                label = ""
+            end
+            disp.drawText(x, TY, k, C_TEXT, C_SEL)
+            x = x + 8
+            if label ~= "" then
+                disp.drawText(x, TY, label, C_DIM, C_BAR)
+                x = x + disp.textWidth(label) + 8
+            end
+        end
+        disp.flush()
+    end
+    draw()
+    while true do
+        for _, k in ipairs(wait_keys(draw)) do
+            local name, ch = k[1], k[2]
+            if name == "esc" then return nil end
+            if name == "enter" then return choices[1][1] end
+            if name == "char" then
+                local l = ch:lower()
+                for _, c in ipairs(choices) do
+                    if c[1] == l then return l end
+                end
+            end
+        end
+    end
+end
+
+-- ── Pick (a list in the terminal area) ───────────────────────────────────────
+
+local theme = View.theme
+local function list_row(left, right, selected, dim, width)
+    local chars, fgs, bgs = {}, {}, {}
+    local bg = selected and theme.sel_bg or theme.bg
+    local lfg = dim and theme.dim or theme.fg
+    right = right or ""
+    local maxr = math.max(0, width - #left - 3)
+    if #right > maxr then right = maxr > 3 and (".." .. right:sub(-(maxr - 2))) or "" end
+    left = left:sub(1, width - 1)
+    local n = 0
+    local function put(s, fg)
+        for i = 1, #s do n = n + 1; chars[n] = s:sub(i, i); fgs[n] = fg; bgs[n] = bg end
+    end
+    put(" " .. left, lfg)
+    local pad = width - n - #right
+    if pad > 0 then put(string.rep(" ", pad), lfg) end
+    put(right, theme.gutter_fg)
+    return View.encode(chars, fgs, bgs, n)
+end
+
+local function pick(title, items, opts)
+    opts = opts or {}
+    local filter = ""
+    local vis = {}
+    local sel = 1
+    local top = 1
+    local show_filter = opts.filter
+    local list_rows = show_filter and ROWS - 1 or ROWS
+
+    local function refilter()
+        vis = {}
+        local f = filter:lower()
+        for i, it in ipairs(items) do
+            if f == "" or it.label:lower():find(f, 1, true) or
+               (it.right and it.right:lower():find(f, 1, true)) then
+                vis[#vis + 1] = i
+            end
+        end
+        if sel > #vis then sel = #vis end
+        if sel < 1 then sel = 1 end
+    end
+
+    if opts.selected then sel = opts.selected end
+    refilter()
+
+    local function draw()
+        draw_header(title)
+        apply_font()
+        if sel < top then top = sel end
+        if sel > top + list_rows - 1 then top = sel - list_rows + 1 end
+        local sb = #vis > list_rows
+        term:setScrollbar(sb)
+        if sb then term:setScrollInfo(#vis, top - 1) end
+        local width = COLS - (sb and 1 or 0)
+        local rows = {}
+        if show_filter then
+            local f = filter == "" and "(type to filter)" or filter
+            local chars, fgs, bgs = {}, {}, {}
+            local s = " Find: " .. f
+            for i = 1, math.min(#s, width) do
+                chars[i] = s:sub(i, i)
+                fgs[i] = (i > 7 and filter ~= "") and theme.fg or theme.op
+                bgs[i] = theme.line_bg
+            end
+            for i = #s + 1, width do chars[i] = " "; fgs[i] = theme.fg; bgs[i] = theme.line_bg end
+            rows[1] = View.encode(chars, fgs, bgs, width)
+        end
+        for r = 1, list_rows do
+            local vi = top + r - 1
+            local it = vis[vi] and items[vis[vi]]
+            if it then
+                rows[#rows + 1] = list_row(it.label, it.right, vi == sel, it.dim, width)
+            else
+                rows[#rows + 1] = ""
+            end
+        end
+        put_rows(rows)
+        term:setCursorVisible(false)
+        term:render()
+        disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+        bar()
+        disp.drawText(6, TY, #vis == 0 and "No match" or "Enter: choose  Esc: back", C_DIM, C_BAR)
+        local pos = #vis > 0 and (sel .. "/" .. #vis) or "0"
+        disp.drawText(320 - 6 - disp.textWidth(pos), TY, pos, C_DIM, C_BAR)
+        disp.flush()
+    end
+
+    draw()
+    while true do
+        for _, k in ipairs(wait_keys(draw)) do
+            local name, ch = k[1], k[2]
+            local n = #vis
+            if name == "esc" then
+                if filter ~= "" then filter = ""; refilter() else return nil end
+            elseif name == "enter" then
+                if n > 0 then return vis[sel] end
+            elseif name == "up" then sel = sel > 1 and sel - 1 or n
+            elseif name == "down" then sel = sel < n and sel + 1 or 1
+            elseif name == "pgup" or name == "C-up" then sel = math.max(1, sel - list_rows)
+            elseif name == "pgdn" or name == "C-down" then sel = math.min(n, sel + list_rows)
+            elseif name == "home" then sel = 1
+            elseif name == "end" then sel = n
+            elseif name == "bksp" then
+                if #filter > 0 then filter = filter:sub(1, -2); refilter() end
+            elseif name == "char" and show_filter then
+                filter = filter .. ch
+                sel = 1
+                refilter()
+            end
+        end
+        draw()
+    end
+end
+
+-- ── Progress ─────────────────────────────────────────────────────────────────
+
+local last_progress = 0
+local function progress(label, done, total)
+    local t = now()
+    if t - last_progress < 150 then return end
+    last_progress = t
+    bar()
+    local pct = total > 0 and (done * 100) // total or 0
+    disp.drawText(6, TY, string.format("%s  %d%%", label, pct), C_TEXT, C_BAR)
+    disp.fillRect(220, FOOT_Y + 6, 94, 6, C_FIELD)
+    disp.fillRect(220, FOOT_Y + 6, (94 * pct) // 100, 6, C_ACCENT)
+    disp.flush()
+end
+
+-- ── Host ─────────────────────────────────────────────────────────────────────
+
+local STATE_PATH = fs.appPath("state.txt")
+local CLIP_PATH = fs.appPath("clipboard.txt")
+
+local host = {}
+host.now = now
+host.prompt = prompt
+host.ask = ask
+host.pick = pick
+host.progress = progress
+function host.browse(dir)
+    if dir and dir ~= "" and not fs.isDir(dir) then dir = nil end
+    local p = fs.browse(dir)
+    input.clearState()
+    return p
+end
+function host.default_dir()
+    return (fs.appPath("x"):gsub("/x$", ""))
+end
+function host.mem_free()
+    local m = sys.getMemInfo()
+    return m and m.psram_free
+end
+function host.clock()
+    local c = sys.getClock()
+    if not c or not c.synced then return c end
+    c.text = string.format("%02d:%02d", c.hour, c.min)
+    if c.epoch and c.epoch > 0 then
+        -- the date from the epoch, in the device's time zone (hour already is)
+        local days = c.epoch // 86400
+        local h_utc = (c.epoch % 86400) // 3600
+        local shift = c.hour - h_utc
+        if shift > 12 then days = days - 1 elseif shift < -12 then days = days + 1 end
+        local z = days + 719468
+        local era = z // 146097
+        local doe = z - era * 146097
+        local yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+        local y = yoe + era * 400
+        local doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+        local mp = (5 * doy + 2) // 153
+        local d = doy - (153 * mp + 2) // 5 + 1
+        local m = mp < 10 and mp + 3 or mp - 9
+        if m <= 2 then y = y + 1 end
+        c.text = string.format("%04d-%02d-%02d %02d:%02d", y, m, d, c.hour, c.min)
+    end
+    return c
+end
+
+local function read_file(path)
+    if not fs.exists(path) then return nil end
+    local ok, data = pcall(fs.readFile, path)
+    if ok then return data end
+    return nil
+end
+
+local function write_file(path, data)
+    local f = fs.open(path, "w")
+    if not f then return false end
+    fs.write(f, data)
+    fs.close(f)
+    return true
+end
+
+local last_state_save = 0
+local function save_state(force)
+    if not ed.state_dirty and not force then return end
+    local t = now()
+    if not force and t - last_state_save < 3000 then return end
+    last_state_save = t
+    ed.state_dirty = false
+    write_file(STATE_PATH, ed:state_text())
+end
+
+local function save_clip()
+    if not ed.clip_dirty then return end
+    ed.clip_dirty = false
+    local text = ed.clip.text or ""
+    if #text > 64 * 1024 then return end
+    write_file(CLIP_PATH, (ed.clip.linewise and "lines\n" or "chars\n") .. text)
+end
+
+local function load_clip()
+    local data = read_file(CLIP_PATH)
+    if not data then return end
+    local kind, text = data:match("^(%a+)\n(.*)$")
+    if kind then ed.clip = { text = text, linewise = kind == "lines" } end
+end
+
+-- Modified documents to <path>.save (or the data dir) when the app fails.
+local function emergency_save()
+    for i, d in ipairs(ed.docs or {}) do
+        if d.buf.modified and d.buf:modified() and d.buf.lines then
+            local path = d.path and (d.path .. ".save") or
+                fs.appPath(string.format("untitled-%d.save", i))
+            pcall(fileio.save, path, d.buf.lines, { trailing_nl = true })
+        end
+    end
+end
+
+-- ── Main ─────────────────────────────────────────────────────────────────────
+
+local pending = nil   -- a system menu item's action, run by the main loop
+
+local function start_screen()
+    if #ed.recent == 0 then
+        local p = host.browse(ed.last_dir)
+        if p then ed:open_path(p) else ed:new_file() end
+        return
+    end
+    local items = {
+        { label = "New file", right = "" },
+        { label = "Open a file...", right = "browse the card" },
+    }
+    for _, r in ipairs(ed.recent) do
+        items[#items + 1] = { label = fileio.basename(r.path), right = r.path, path = r.path }
+    end
+    -- the editor has no document yet: give the header something to show
+    ed:new_file()
+    local i = pick("Text Editor", items, { selected = 3, filter = true })
+    if not i or i == 1 then return end
+    if i == 2 then
+        local p = host.browse(ed.last_dir)
+        if p then ed:open_path(p) end
+        return
+    end
+    ed:open_path(items[i].path)
+end
+
+local function run_key(name, ch)
+    local ok, err = pcall(ed.key, ed, name, ch)
+    if not ok then
+        -- the OS's exit signal (a light userdata) is not ours to catch
+        if type(err) ~= "string" then error(err, 0) end
+        local d = ed.doc
+        if d and d.buf and d.buf.group then d.buf:finish(d.cy, d.cx) end
+        sys.log("editor error: " .. tostring(err))
+        ed:error("Error: " .. tostring(err))
+    end
+end
+
+local function main()
+    ed = Editor.new(host)
+    ed.rows, ed.cols = ROWS, COLS
+    ed:load_state(read_file(STATE_PATH))
+    if not read_file(STATE_PATH) and pc.sysconfig then
+        -- the font setting before 2.0 lived in the system config
+        local f = tonumber(pc.sysconfig.get("editor_font") or "")
+        if f == 1 then ed.settings.font = 1 end
+    end
+    load_clip()
+    apply_font()
+
+    sys.addMenuItem("Save", function() pending = "save" end)
+    sys.addMenuItem("Save all and quit", function() pending = "save_quit" end)
+    sys.addMenuItem("Quit without saving", function()
+        save_state(true)
+        sys.exit()
+    end)
+
+    start_screen()
+
+    local last_draw = 0
+    local drawn_msg = nil
+    draw_editor()
+    while not ed.quit do
+        local keys = read_keys()
+        for _, k in ipairs(keys) do
+            run_key(k[1], k[2])
+            if ed.quit then break end
+        end
+        if pending then
+            local p = pending
+            pending = nil
+            if p == "save" then ed:save_doc(ed.doc)
+            elseif p == "save_quit" then
+                for _, d in ipairs(ed.docs) do
+                    if d.buf:modified() then ed:switch_to(d); ed:save_doc(d) end
+                end
+                ed:quit_all()
+            end
+        end
+        if ed.quit then break end
+        save_state(false)
+        local t = now()
+        local msg_gone = ed.msg and drawn_msg == ed.msg_time and t - ed.msg_time >= MSG_MS
+        if #keys > 0 or t - last_draw >= IDLE_MS or msg_gone then
+            draw_editor()
+            last_draw = t
+            drawn_msg = (ed.msg and t - ed.msg_time < MSG_MS) and ed.msg_time or nil
+        else
+            sys.sleep(16)
+        end
+    end
+    save_state(true)
+    save_clip()
+end
+
+local ok, err = pcall(main)
+if not ok then
+    if type(err) == "string" then pcall(emergency_save) end
+    error(err, 0)
+end

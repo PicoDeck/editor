@@ -1,0 +1,613 @@
+-- Host unit tests: lua tests/unit/run.lua [filter]
+local here = arg[0]:match("^(.*)/[^/]*$") or "."
+package.path = here .. "/../../?.lua;" .. here .. "/?.lua;" .. package.path
+
+local H = require("harness")
+local tu = require("textutil")
+local Buffer = require("buffer")
+local fileio = require("fileio")
+local Editor = require("editor")
+local View = require("view")
+local syntax = require("syntax")
+
+local test, eq, ok, lines = H.test, H.eq, H.ok, H.lines
+
+-- An editor on a fresh memfs, with one document holding `text`.
+local function make(text, script, files)
+    local fs = H.memfs(files or {})
+    fileio.fs = fs
+    local host = H.host(script)
+    local ed = Editor.new(host)
+    if text then
+        fs.files["/t/a.txt"] = text
+        fs.dirs["/t"] = true
+        ed:open_path("/t/a.txt")
+    else
+        ed:new_file()
+    end
+    return ed, fs, host
+end
+
+local function buf_lines(ed) return ed.doc.buf.lines end
+local function cur(ed) return ed.doc.cy, ed.doc.cx end
+
+-- ── textutil ─────────────────────────────────────────────────────────────────
+
+test("utf8 stepping", function()
+    local s = "a\195\169b\226\128\153c"   -- a é b ' c
+    eq(tu.next_pos(s, 1), 2)
+    eq(tu.next_pos(s, 2), 4)
+    eq(tu.next_pos(s, 5), 8)
+    eq(tu.prev_pos(s, 8), 5)
+    eq(tu.prev_pos(s, 4), 2)
+    eq(tu.prev_pos(s, 2), 1)
+    -- a stray continuation byte is one char
+    eq(tu.next_pos("\128x", 1), 2)
+end)
+
+test("cells: tabs, non-ascii, columns", function()
+    local info = tu.cells("\tab", 4)
+    eq(info.text, "    ab")
+    eq(tu.col_of("\tab", 2, 4), 4)
+    eq(tu.x_of_col("\tab", 2, 4), 1)   -- inside the tab
+    eq(tu.x_of_col("\tab", 4, 4), 2)
+    local s = "x\195\169y"
+    eq(tu.cells(s, 4).text, "xey")
+    eq(tu.col_of(s, 4, 4), 2)
+    eq(tu.x_of_col(s, 2, 4), 4)
+    eq(tu.cells("a\1b", 4).text, "a?b")
+    ok(tu.cells("a\1b", 4).dim[2])
+    eq(tu.col_of("abc", 4, 4), 3)
+end)
+
+test("wrap segments", function()
+    local segs = tu.wrap_segments("hello world this is", 8)
+    eq(segs[1], 0)
+    eq(segs[2], 6)   -- after "hello "
+    eq(#tu.wrap_segments("short", 8), 1)
+    local long = string.rep("x", 20)
+    local s2 = tu.wrap_segments(long, 8)
+    eq(#s2, 3)
+end)
+
+test("word motion", function()
+    local l = "foo bar.baz  qux"
+    eq(tu.next_word(l, 1), 5)
+    eq(tu.next_word(l, 5), 8)
+    eq(tu.next_word(l, 8), 9)
+    eq(tu.prev_word(l, 14), 9)
+    eq(tu.prev_word(l, 5), 1)
+end)
+
+-- ── buffer ───────────────────────────────────────────────────────────────────
+
+test("buffer insert/delete multiline and undo", function()
+    local b = Buffer.new({ "hello", "world" })
+    b:begin("edit", 1, 3)
+    local y, x = b:insert(1, 3, "XX\nYY")
+    b:finish(y, x)
+    lines(b.lines, { "heXX", "YYllo", "world" })
+    eq(y, 2); eq(x, 3)
+    b:begin("edit", 1, 2)
+    local t = b:delete(1, 2, 3, 2)
+    b:finish(1, 2)
+    eq(t, "eXX\nYYllo\nw")
+    lines(b.lines, { "horld" })
+    b:undo()
+    lines(b.lines, { "heXX", "YYllo", "world" })
+    b:undo()
+    lines(b.lines, { "hello", "world" })
+    b:redo(); b:redo()
+    lines(b.lines, { "horld" })
+end)
+
+test("buffer modified tracks the save point", function()
+    local b = Buffer.new({ "a" })
+    ok(not b:modified())
+    b:insert(1, 2, "b")
+    ok(b:modified())
+    b:mark_saved()
+    ok(not b:modified())
+    b:insert(1, 3, "c")
+    ok(b:modified())
+    b:undo()
+    ok(not b:modified(), "undo back to the save")
+    b:undo()
+    ok(b:modified(), "undo past the save")
+end)
+
+test("buffer set_line records minimal change", function()
+    local b = Buffer.new({ "local x = 1" })
+    b:set_line(1, "local y = 1")
+    eq(b.lines[1], "local y = 1")
+    b:undo()
+    eq(b.lines[1], "local x = 1")
+end)
+
+-- ── editing ──────────────────────────────────────────────────────────────────
+
+test("typing and word-level undo", function()
+    local ed = make(nil)
+    ed:type("hello world")
+    lines(buf_lines(ed), { "hello world" })
+    ed:key("C-z")
+    lines(buf_lines(ed), { "hello" })
+    ed:key("C-z")
+    lines(buf_lines(ed), { "" })
+    ed:key("C-y")
+    lines(buf_lines(ed), { "hello" })
+end)
+
+test("enter auto-indents, and after an opener adds a level", function()
+    local ed = make(nil)
+    ed.settings.expand_tabs = true
+    ed.doc.lang = syntax.get("lua"); ed.doc.lang_key = "lua"
+    ed:type("if x then\nfoo()\n")
+    lines(buf_lines(ed), { "if x then", "    foo()", "    " })
+end)
+
+test("enter between braces puts the closer on its own line", function()
+    local ed = make(nil)
+    ed.doc.lang = syntax.get("c"); ed.doc.lang_key = "c"
+    ed:type("f() {}")
+    ed:key("left")
+    ed:key("enter")
+    lines(buf_lines(ed), { "f() {", "\t", "}" })
+    eq(ed.doc.cy, 2); eq(ed.doc.cx, 2)
+end)
+
+test("closing brace on an indented line dedents", function()
+    local ed = make(nil)
+    ed.doc.lang = syntax.get("c"); ed.doc.lang_key = "c"
+    ed:type("x {\n")
+    ed:type("}")
+    lines(buf_lines(ed), { "x {", "}" })
+end)
+
+test("backspace joins lines and deletes utf8 chars whole", function()
+    local ed = make("ab\n\195\169x\n")
+    ed.doc.cy, ed.doc.cx = 2, 3
+    ed:key("bksp")
+    lines(buf_lines(ed), { "ab", "x" })
+    ed:key("bksp")
+    lines(buf_lines(ed), { "abx" })
+    eq(ed.doc.cx, 3)
+end)
+
+test("smart backspace with spaces removes a level", function()
+    local ed = make(nil)
+    ed.settings.expand_tabs = true
+    ed:key("tab")
+    lines(buf_lines(ed), { "    " })
+    ed:key("char", " ")
+    ed:key("bksp")
+    lines(buf_lines(ed), { "    " })
+    ed:key("bksp")
+    lines(buf_lines(ed), { "" })
+end)
+
+test("cut lines accumulate, paste puts them back", function()
+    local ed = make("one\ntwo\nthree\nfour\n")
+    ed:key("C-k"); ed:key("C-k")
+    lines(buf_lines(ed), { "three", "four" })
+    eq(ed.clip.text, "one\ntwo\n")
+    ed:key("down")
+    ed:key("C-u")
+    lines(buf_lines(ed), { "three", "one", "two", "four" })
+    ed:key("C-z")
+    lines(buf_lines(ed), { "three", "four" })
+end)
+
+test("mark, move, copy, paste", function()
+    local ed = make("hello world\n")
+    ed:key("C-space")
+    for _ = 1, 5 do ed:key("right") end
+    eq(ed:selected_text(), "hello")
+    ed:key("C-c")
+    ok(not ed:selection(), "copy clears the mark")
+    ed:key("end")
+    ed:key("C-v")
+    lines(buf_lines(ed), { "hello worldhello" })
+end)
+
+test("select all then type replaces everything", function()
+    local ed = make("a\nb\nc")
+    ed:key("C-a")
+    ed:type("z")
+    lines(buf_lines(ed), { "z" })
+end)
+
+test("a transient selection goes on a move", function()
+    local ed = make("abc def\n")
+    ed:key("C-a")
+    ed:key("left")
+    ok(not ed:selection())
+    eq(ed.doc.cy, 1); eq(ed.doc.cx, 1)
+end)
+
+test("indent and unindent a selection", function()
+    local ed = make("a\nb\nc\n")
+    ed:key("C-space"); ed:key("down"); ed:key("down")
+    ed:key("tab")
+    lines(buf_lines(ed), { "\ta", "\tb", "c" })
+    ed:key("A-tab")
+    lines(buf_lines(ed), { "a", "b", "c" })
+end)
+
+test("duplicate and move lines", function()
+    local ed = make("one\ntwo\n")
+    ed:key("C-d")
+    lines(buf_lines(ed), { "one", "one", "two" })
+    eq(ed.doc.cy, 2)
+    ed:key("A-down")
+    lines(buf_lines(ed), { "one", "two", "one" })
+    eq(ed.doc.cy, 3)
+    ed:key("A-up"); ed:key("A-up")
+    lines(buf_lines(ed), { "one", "one", "two" })
+    eq(ed.doc.cy, 1)
+end)
+
+test("comment toggle (lua)", function()
+    local ed = make("  a = 1\n  b = 2\n")
+    ed.doc.path = "/t/a.lua"; ed.doc.lang = syntax.get("lua"); ed.doc.lang_key = "lua"
+    ed:key("C-space"); ed:key("down"); ed:key("down")
+    ed:key("C-/")
+    lines(buf_lines(ed), { "  -- a = 1", "  -- b = 2" })
+    ed:key("C-/")
+    lines(buf_lines(ed), { "  a = 1", "  b = 2" })
+end)
+
+test("justify a paragraph", function()
+    local ed = make("one two three\nfour five six seven\n\nnext\n")
+    ed.settings.fill_col = 10
+    ed:key("C-j")
+    lines(buf_lines(ed), { "one two", "three four", "five six", "seven", "", "next" })
+end)
+
+test("justify keeps a comment prefix", function()
+    local ed = make("-- aaa bbb ccc ddd\n")
+    ed.settings.fill_col = 12
+    ed:key("C-j")
+    lines(buf_lines(ed), { "-- aaa bbb", "-- ccc ddd" })
+end)
+
+test("overwrite mode", function()
+    local ed = make("abc\n")
+    ed:key("insert")
+    ed:type("XY")
+    lines(buf_lines(ed), { "XYc" })
+end)
+
+test("delete word back and forward", function()
+    local ed = make("foo bar baz\n")
+    ed.doc.cx = 8
+    ed:key("C-bksp")
+    lines(buf_lines(ed), { "foo  baz" })
+    ed:key("C-del")
+    lines(buf_lines(ed), { "foo baz" })
+end)
+
+-- ── search and replace ───────────────────────────────────────────────────────
+
+test("find, find next, wraps", function()
+    local ed = make("foo\nbar foo\nfoo\n", { prompt = { "foo" } })
+    ed.doc.cy, ed.doc.cx = 2, 1
+    ed:key("C-f")
+    eq(ed.doc.my, 2); eq(ed.doc.mx, 5)
+    ed:key("C-g")
+    eq(ed.doc.cy, 3); eq(ed.doc.mx, 1)
+    ed:key("C-g")
+    eq(ed.doc.cy, 1)
+    eq(ed.msg, "Search wrapped")
+    ed:key("C-S-g")
+    eq(ed.doc.cy, 3)
+end)
+
+test("find is case-insensitive unless toggled; whole words", function()
+    local ed = make("Foo food foo\n", { prompt = { "foo", "foo" } })
+    ed:key("C-f")
+    eq(ed.doc.mx, 1)
+    ed.search.word = true
+    ed.search.case = true
+    ed.doc.cy, ed.doc.cx = 1, 1
+    ed:clear_mark()
+    ed:key("C-f")
+    eq(ed.doc.mx, 10)
+end)
+
+test("find not found", function()
+    local ed = make("abc\n", { prompt = { "zzz" } })
+    ed:key("C-f")
+    eq(ed.msg, "Not found: zzz")
+    ok(not ed:selection())
+end)
+
+test("replace all, one undo", function()
+    local ed = make("a cat, a cat\ncat\n", { prompt = { "cat", "dog" }, ask = { "a" } })
+    ed:key("C-r")
+    lines(buf_lines(ed), { "a dog, a dog", "dog" })
+    eq(ed.msg, "Replaced 3 matches")
+    ed:key("C-z")
+    lines(buf_lines(ed), { "a cat, a cat", "cat" })
+end)
+
+test("replace asks per match and wraps around once", function()
+    local ed = make("x1 x2\nx3\n", { prompt = { "x", "y" }, ask = { "y", "n", "y" } })
+    ed.doc.cy, ed.doc.cx = 1, 4
+    ed:key("C-r")
+    -- from x2: y, x3: n, then wraps to x1: y
+    lines(buf_lines(ed), { "y1 y2", "x3" })
+end)
+
+test("replace with lua pattern captures", function()
+    local ed = make("key=val\n", { prompt = { "(%w+)=(%w+)", "%2=%1" }, ask = { "a" } })
+    ed.search.pattern = true
+    ed:key("C-r")
+    lines(buf_lines(ed), { "val=key" })
+end)
+
+test("goto line and column", function()
+    local ed = make("a\nb\nc\nd\n", { prompt = { "3:1", "-1", "nope" } })
+    ed:key("C-l")
+    eq(ed.doc.cy, 3)
+    ed:key("C-l")
+    eq(ed.doc.cy, 4)
+    ed:key("C-l")
+    ok(ed.msg_err)
+end)
+
+test("matching bracket", function()
+    local ed = make("f(a, {b}\n)\n")
+    ed.doc.cx = 2
+    ed:key("C-]")
+    eq(ed.doc.cy, 2); eq(ed.doc.cx, 1)
+    ed:key("C-]")
+    eq(ed.doc.cy, 1); eq(ed.doc.cx, 2)
+end)
+
+-- ── files ────────────────────────────────────────────────────────────────────
+
+test("save keeps a trailing newline and writes atomically", function()
+    local ed, fs = make("one\ntwo\n")
+    ed:type("X")
+    ok(ed.doc.buf:modified())
+    ed:key("C-s")
+    eq(fs.files["/t/a.txt"], "Xone\ntwo\n")
+    ok(not fs.files["/t/a.txt~new"])
+    ok(not ed.doc.buf:modified())
+end)
+
+test("no trailing newline stays that way; CRLF round trip", function()
+    local ed, fs = make("a\r\nb")
+    ok(ed.doc.crlf)
+    lines(buf_lines(ed), { "a", "b" })
+    ed:type("Z")
+    ed:key("C-s")
+    eq(fs.files["/t/a.txt"], "Za\r\nb")
+end)
+
+test("save untitled prompts for a name relative to the last dir", function()
+    local ed, fs = make(nil, { prompt = { "notes.txt" } })
+    ed.last_dir = "/docs"
+    fs.dirs["/docs"] = true
+    ed:type("hi")
+    ed:key("C-s")
+    eq(fs.files["/docs/notes.txt"], "hi\n")
+    eq(ed.doc.path, "/docs/notes.txt")
+end)
+
+test("save as: // restarts at the root; a missing folder is made", function()
+    local ed, fs = make(nil, { prompt = { "/data/editor//new/dir/n.txt" }, ask = { "y" } })
+    ed:type("x")
+    ed:key("C-s")
+    eq(fs.files["/new/dir/n.txt"], "x\n")
+end)
+
+test("save as onto an existing file asks", function()
+    local ed, fs = make("x\n", { prompt = { "/t/b.txt" }, ask = { "n" } }, { ["/t/b.txt"] = "old" })
+    ed:key("C-S-s")
+    eq(fs.files["/t/b.txt"], "old")
+    eq(ed.msg, "Not saved")
+end)
+
+test("a failed write leaves the file alone", function()
+    local ed, fs = make("keep\n")
+    ed:type("X")
+    fs.short_write = true
+    ed:key("C-s")
+    eq(fs.files["/t/a.txt"], "keep\n")
+    ok(ed.msg_err)
+    ok(ed.doc.buf:modified())
+end)
+
+test("backup on save", function()
+    local ed, fs = make("v1\n")
+    ed.settings.backup = true
+    ed:type("2")
+    ed:key("C-s")
+    eq(fs.files["/t/a.txt~"], "v1\n")
+    eq(fs.files["/t/a.txt"], "2v1\n")
+end)
+
+test("open a second file, switch, close asks to save", function()
+    local ed, fs = make("first\n", { browse = { "/t/b.txt" }, ask = { "c", "n" } },
+        { ["/t/b.txt"] = "second\n" })
+    ed:key("C-o")
+    eq(#ed.docs, 2)
+    eq(ed.doc.path, "/t/b.txt")
+    ed:type("!")
+    ed:key("C-q")            -- cancel
+    eq(#ed.docs, 2)
+    ed:key("C-q")            -- no
+    eq(#ed.docs, 1)
+    eq(ed.doc.path, "/t/a.txt")
+    eq(fs.files["/t/b.txt"], "second\n")
+end)
+
+test("opening into a pristine untitled doc replaces it", function()
+    local ed = make(nil, { browse = { "/t/b.txt" } }, { ["/t/b.txt"] = "b\n" })
+    ed:key("C-o")
+    eq(#ed.docs, 1)
+end)
+
+test("closing the last file quits", function()
+    local ed = make("x\n")
+    ed:key("esc")
+    ok(ed.quit)
+end)
+
+test("esc clears a selection first", function()
+    local ed = make("x\n")
+    ed:key("C-a")
+    ed:key("esc")
+    ok(not ed.quit)
+    ok(not ed:selection())
+end)
+
+test("big files open read-only in the pager", function()
+    local parts = {}
+    for i = 1, 1000 do parts[#parts + 1] = "line " .. i end
+    local text = table.concat(parts, "\n") .. "\n"
+    local old = Editor.EDIT_LIMIT
+    Editor.EDIT_LIMIT = 1000
+    local ed = make(text, { prompt = { "line 777" } })
+    Editor.EDIT_LIMIT = old
+    ok(ed.doc.readonly)
+    eq(ed.doc.buf:count(), 1001)
+    eq(ed.doc.buf:line(500), "line 500")
+    eq(ed.doc.buf:line(1), "line 1")
+    eq(ed.doc.buf:line(1000), "line 1000")
+    ed:type("x")
+    ok(ed.msg_err)
+    ed:key("C-f")
+    eq(ed.doc.cy, 777)
+end)
+
+test("restores the cursor of a recent file", function()
+    local ed, fs = make("a\nb\nc\n")
+    ed.doc.cy = 3
+    ed:key("C-q")
+    local ed2 = Editor.new(H.host())
+    ed2:load_state(ed:state_text())
+    ed2:open_path("/t/a.txt")
+    eq(ed2.doc.cy, 3)
+end)
+
+test("state round trip", function()
+    local ed = make(nil)
+    ed.settings.wrap = true
+    ed.settings.tab_width = 8
+    ed.hist.find = { "b", "a" }
+    ed.last_dir = "/x y"
+    local ed2 = Editor.new(H.host())
+    ed2:load_state(ed:state_text())
+    eq(ed2.settings.wrap, true)
+    eq(ed2.settings.tab_width, 8)
+    eq(ed2.hist.find[1], "b")
+    eq(ed2.hist.find[2], "a")
+    eq(ed2.last_dir, "/x y")
+end)
+
+-- ── view ─────────────────────────────────────────────────────────────────────
+
+test("view shows lines and places the cursor", function()
+    local ed = make("hello\n\tworld\n")
+    ed.doc.cy, ed.doc.cx = 2, 2
+    local rows, cx, cy = View.render(ed)
+    eq(View.strip(rows[1]):gsub("%s+$", ""), "hello")
+    eq(View.strip(rows[2]):gsub("%s+$", ""), "    world")
+    eq(cx, 4); eq(cy, 1)
+end)
+
+test("view with line numbers", function()
+    local ed = make("a\nb\n")
+    ed.settings.line_numbers = true
+    ed.doc.cy, ed.doc.cx = 2, 2
+    local rows, cx = View.render(ed)
+    eq(View.strip(rows[1]), " 1 a")
+    eq(cx, 4)
+end)
+
+test("no wrap: scrolls horizontally", function()
+    local ed = make(string.rep("x", 100) .. "\n")
+    ed:key("end")
+    local rows, cx = View.render(ed)
+    ok(ed.doc.left > 0)
+    ok(cx < 53)
+end)
+
+test("wrap: up/down move by screen rows", function()
+    local ed = make(string.rep("abcd ", 30) .. "\nend\n")
+    ed.settings.wrap = true
+    ed:scroll_to_cursor()
+    local t = View.text(ed)
+    ok(#t[1] <= 53)
+    ok(t[2] ~= "")
+    ed:key("down")
+    eq(ed.doc.cy, 1)
+    ok(ed.doc.cx > 40)
+    ed:key("down"); ed:key("down")
+    eq(ed.doc.cy, 2)
+end)
+
+test("scrolls down to keep the cursor visible", function()
+    local parts = {}
+    for i = 1, 100 do parts[i] = "l" .. i end
+    local ed = make(table.concat(parts, "\n"))
+    for _ = 1, 30 do ed:key("down") end
+    eq(ed.doc.cy, 31)
+    eq(ed.doc.top_y, 31 - 23 + 1)
+    local t = View.text(ed)
+    eq(t[23], "l31")
+    ed:key("pgdn")
+    ok(ed.doc.cy > 50)
+end)
+
+test("syntax: lua tokens and block comment state", function()
+    local lang = syntax.get("lua")
+    local spans = {}
+    local st = syntax.highlight(lang, 'local s = "x" -- hi', "", spans)
+    eq(st, "")
+    eq(spans[1][3], "kw")
+    eq(spans[2][3], "str")
+    eq(spans[3][3], "com")
+    st = syntax.highlight(lang, "x = 1 --[[ open", "", {})
+    eq(st, "c:]]")
+    st = syntax.highlight(lang, "still ]] y", st, {})
+    eq(st, "")
+    eq(syntax.next_state("lua", lang, "plain line", ""), "")
+end)
+
+test("syntax: detection", function()
+    eq(syntax.detect("/a/b.lua"), "lua")
+    eq(syntax.detect("/a/Makefile"), "make")
+    eq(syntax.detect("/a/x", "#!/usr/bin/env python3"), "python")
+    eq(syntax.detect("/a/x.unknown"), "text")
+end)
+
+test("view caches syntax state across lines", function()
+    local ed = make("a --[[\nb\n]] c\n")
+    ed.doc.path = "/t/a.lua"; ed.doc.lang = syntax.get("lua"); ed.doc.lang_key = "lua"
+    eq(ed:syn_state(2), "c:]]")
+    eq(ed:syn_state(4), "")
+    ed.doc.cy, ed.doc.cx = 1, 3
+    ed:type("x")
+    eq(ed:syn_state(2), "c:]]")
+end)
+
+test("palette runs a command", function()
+    local ed = make("x\n", { pick = { function(title, items)
+        for i, it in ipairs(items) do if it.id == "toggle_wrap" then return i end end
+    end } })
+    ed:key("f1")
+    eq(ed.settings.wrap, true)
+end)
+
+test("key labels", function()
+    eq(Editor.key_label("C-S-s"), "Ctrl+Shift+S")
+    eq(Editor.key_label("A-x"), "Alt+X")
+    eq(Editor.key_label("pgdn"), "PgDn")
+end)
+
+local filter = arg[1]
+os.exit(H.run(filter) and 0 or 1)

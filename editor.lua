@@ -1,0 +1,2058 @@
+-- The editor: open documents, the cursor and selection, every command and
+-- the keymap. It talks to the device only through `host` (prompts, dialogs,
+-- the file browser, time, the state file), so the host tests drive it with
+-- a fake host and synthetic keys. Pure Lua.
+--
+-- Keys arrive as names: "char" (with the typed character), "C-s" (Ctrl+S),
+-- "C-S-s" (Ctrl+Shift+S), "A-x" (Alt+X), "up", "C-left", "home", "pgdn",
+-- "f1", "enter", "bksp", "del", "tab", "esc", "insert".
+
+local tu     = require("textutil")
+local Buffer = require("buffer")
+local syntax = require("syntax")
+local fileio = require("fileio")
+
+local Editor = {}
+Editor.__index = Editor
+
+Editor.EDIT_LIMIT = 384 * 1024   -- larger files open read-only in the pager
+Editor.VERSION = "2.0.0"
+
+local DEFAULTS = {
+    wrap = false, line_numbers = false, tab_width = 4, expand_tabs = false,
+    auto_indent = true, syntax = true, whitespace = false, hl_line = true,
+    font = 0, fill_col = 72, backup = false, scroll_margin = 0,
+}
+Editor.DEFAULTS = DEFAULTS
+local BOOL_SETTINGS = { wrap = true, line_numbers = true, expand_tabs = true,
+    auto_indent = true, syntax = true, whitespace = true, hl_line = true,
+    backup = true }
+
+local HUGE = math.maxinteger
+
+-- ── Construction ─────────────────────────────────────────────────────────────
+
+function Editor.new(host)
+    local self = setmetatable({}, Editor)
+    self.host = host
+    self.settings = {}
+    for k, v in pairs(DEFAULTS) do self.settings[k] = v end
+    self.docs = {}
+    self.doc = nil
+    self.clip = { text = "", linewise = false }
+    self.search = { text = nil, repl = nil, case = false, pattern = false,
+                    word = false, active = false }
+    self.hist = { find = {}, replace = {}, ["goto"] = {}, path = {} }
+    self.recent = {}          -- { {path=, y=, x=}, ... } most recent first
+    self.last_dir = nil
+    self.rows, self.cols = 23, 53
+    self.msg, self.msg_time, self.msg_err = nil, 0, false
+    self.overwrite = false
+    self.quit = false
+    self.last_cmd = nil
+    self.state_dirty = false
+    return self
+end
+
+local function now(self)
+    return self.host and self.host.now and self.host.now() or 0
+end
+
+function Editor:message(text, is_err)
+    self.msg = text
+    self.msg_time = now(self)
+    self.msg_err = is_err or false
+end
+
+function Editor:error(text) self:message(text, true) end
+
+-- ── Documents ────────────────────────────────────────────────────────────────
+
+local function new_doc(buf, path)
+    return {
+        buf = buf, path = path,
+        cy = 1, cx = 1, want = nil,
+        my = nil, mx = nil, sticky = false,
+        top_y = 1, top_seg = 1, left = 0,
+        crlf = false, trailing_nl = true,
+        lang_key = "text", lang = syntax.get("text"),
+        syn = { "" }, syn_valid = 1,
+        readonly = false,
+    }
+end
+
+local function set_lang(doc)
+    doc.lang_key = syntax.detect(doc.path, doc.buf:line(1))
+    doc.lang = syntax.get(doc.lang_key)
+    doc.syn = { "" }
+    doc.syn_valid = 1
+end
+
+function Editor:doc_name(d)
+    d = d or self.doc
+    if not d.path then return "Untitled" end
+    return fileio.basename(d.path)
+end
+
+local function pristine(d)
+    return d and not d.path and not d.buf:modified() and d.buf:count() == 1 and
+           d.buf:line(1) == "" and not d.readonly
+end
+
+function Editor:add_doc(d)
+    if pristine(self.doc) then
+        for i, x in ipairs(self.docs) do
+            if x == self.doc then self.docs[i] = d; self.doc = d; return d end
+        end
+    end
+    self.docs[#self.docs + 1] = d
+    self.doc = d
+    return d
+end
+
+function Editor:new_file()
+    local d = new_doc(Buffer.new({ "" }), nil)
+    self:add_doc(d)
+    self:message("New file")
+    return d
+end
+
+function Editor:doc_index(d)
+    for i, x in ipairs(self.docs) do if x == d then return i end end
+end
+
+function Editor:switch_to(d)
+    self.doc = d
+    self:scroll_to_cursor()
+end
+
+-- ── Recent files and the state file ──────────────────────────────────────────
+
+function Editor:remember(d)
+    if not d.path then return end
+    for i = #self.recent, 1, -1 do
+        if self.recent[i].path == d.path then table.remove(self.recent, i) end
+    end
+    table.insert(self.recent, 1, { path = d.path, y = d.cy, x = d.cx })
+    while #self.recent > 20 do table.remove(self.recent) end
+    self.state_dirty = true
+end
+
+local function push_hist(list, text)
+    if not text or text == "" then return end
+    for i = #list, 1, -1 do if list[i] == text then table.remove(list, i) end end
+    table.insert(list, 1, text)
+    while #list > 15 do table.remove(list) end
+end
+
+-- The state file: one record per line.
+function Editor:state_text()
+    local out = { "v 1" }
+    local keys = {}
+    for k in pairs(self.settings) do keys[#keys + 1] = k end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+        local v = self.settings[k]
+        if type(v) == "boolean" then v = v and 1 or 0 end
+        out[#out + 1] = "set " .. k .. " " .. tostring(v)
+    end
+    for _, r in ipairs(self.recent) do
+        out[#out + 1] = string.format("recent %d %d %s", r.y, r.x, r.path)
+    end
+    for kind, list in pairs(self.hist) do
+        for i = #list, 1, -1 do out[#out + 1] = "hist " .. kind .. " " .. list[i] end
+    end
+    if self.last_dir then out[#out + 1] = "dir " .. self.last_dir end
+    out[#out + 1] = string.format("search %d %d %d", self.search.case and 1 or 0,
+        self.search.pattern and 1 or 0, self.search.word and 1 or 0)
+    return table.concat(out, "\n") .. "\n"
+end
+
+function Editor:load_state(text)
+    if not text then return end
+    self.recent = {}
+    for line in text:gmatch("[^\n]+") do
+        local k, v = line:match("^set (%S+) (.*)$")
+        if k and DEFAULTS[k] ~= nil then
+            if BOOL_SETTINGS[k] then self.settings[k] = v == "1"
+            else self.settings[k] = tonumber(v) or DEFAULTS[k] end
+        end
+        local y, x, p = line:match("^recent (%d+) (%d+) (.+)$")
+        if y then self.recent[#self.recent + 1] = { path = p, y = tonumber(y), x = tonumber(x) } end
+        local kind, h = line:match("^hist (%S+) (.+)$")
+        if kind and self.hist[kind] then push_hist(self.hist[kind], h) end
+        local d = line:match("^dir (.+)$")
+        if d then self.last_dir = d end
+        local c, pt, w = line:match("^search (%d) (%d) (%d)$")
+        if c then
+            self.search.case, self.search.pattern, self.search.word = c == "1", pt == "1", w == "1"
+        end
+    end
+    local tw = self.settings.tab_width
+    if tw ~= 2 and tw ~= 4 and tw ~= 8 then self.settings.tab_width = 4 end
+    if self.settings.font ~= 0 and self.settings.font ~= 1 then self.settings.font = 0 end
+end
+
+-- ── Paths ────────────────────────────────────────────────────────────────────
+
+function Editor:base_dir()
+    local d = self.doc
+    if d and d.path then return fileio.dir_of(d.path) end
+    return self.last_dir or (self.host.default_dir and self.host.default_dir()) or ""
+end
+
+local function normalize(path)
+    local parts = {}
+    for p in path:gmatch("[^/]+") do
+        if p == ".." then
+            if #parts > 0 then table.remove(parts) end
+        elseif p ~= "." then
+            parts[#parts + 1] = p
+        end
+    end
+    return "/" .. table.concat(parts, "/")
+end
+Editor.normalize = normalize
+
+function Editor:resolve(path)
+    path = path:match("^%s*(.-)%s*$")
+    if path == "" then return nil end
+    -- "//" starts again from the root: typing "/x" after a default dir
+    local restart = path:match(".*/(/.*)$")
+    if restart then path = restart end
+    if path:sub(1, 1) ~= "/" then path = self:base_dir() .. "/" .. path end
+    return normalize(path)
+end
+
+-- ── Geometry ─────────────────────────────────────────────────────────────────
+
+-- rows, gutter width, content width, scrollbar width
+function Editor:geometry()
+    local d = self.doc
+    local n = d.buf:count()
+    local gutter = 0
+    if self.settings.line_numbers then
+        gutter = #tostring(n) + 1
+        if gutter < 3 then gutter = 3 end
+    end
+    local sb = n > self.rows and 1 or 0
+    return self.rows, gutter, self.cols - gutter - sb, sb
+end
+
+function Editor:tabw() return self.settings.tab_width end
+
+-- Wrap segments of line y for width w (cached on the line's cells).
+function Editor:segs(y, w)
+    local info = tu.cells(self.doc.buf:line(y), self.settings.tab_width)
+    if info.sw ~= w then
+        info.segs = tu.wrap_segments(info.text, w)
+        info.sw = w
+    end
+    return info.segs, info
+end
+
+-- Number of screen rows line y takes.
+function Editor:line_rows(y, w)
+    if not self.settings.wrap then return 1 end
+    return #self:segs(y, w)
+end
+
+-- Cursor's display column, and (wrapping) its segment and column in it.
+function Editor:cursor_cell(w)
+    local d = self.doc
+    local line = d.buf:line(d.cy)
+    local col = tu.col_of(line, d.cx, self.settings.tab_width)
+    if not self.settings.wrap then return col, 1, col end
+    local segs, info = self:segs(d.cy, w)
+    local s, c = tu.segment_of(segs, col, info.n, w)
+    return col, s, c
+end
+
+-- Move the (y, seg) row anchor by n screen rows. Returns the new anchor.
+function Editor:step_rows(y, seg, n, w)
+    local count = self.doc.buf:count()
+    local wrap = self.settings.wrap
+    if not wrap then
+        y = y + n
+        if y < 1 then y = 1 end
+        if y > count then y = count end
+        return y, 1
+    end
+    while n > 0 do
+        if seg < self:line_rows(y, w) then seg = seg + 1
+        elseif y < count then y = y + 1; seg = 1
+        else break end
+        n = n - 1
+    end
+    while n < 0 do
+        if seg > 1 then seg = seg - 1
+        elseif y > 1 then y = y - 1; seg = self:line_rows(y, w)
+        else break end
+        n = n + 1
+    end
+    return y, seg
+end
+
+-- Screen row (0-based) of the cursor from the current top, or nil when it
+-- is above the top.
+function Editor:cursor_row()
+    local d = self.doc
+    local rows, _, w = self:geometry()
+    local _, cseg = self:cursor_cell(w)
+    if d.cy < d.top_y or (d.cy == d.top_y and cseg < d.top_seg) then return nil end
+    if not self.settings.wrap then return d.cy - d.top_y end
+    local r = 0
+    for y = d.top_y, d.cy do
+        local from = (y == d.top_y) and d.top_seg or 1
+        local to = (y == d.cy) and cseg or self:line_rows(y, w)
+        r = r + (to - from + 1)
+        if r > rows * 4 then return r end
+    end
+    return r - 1
+end
+
+function Editor:clamp_cursor()
+    local d = self.doc
+    local n = d.buf:count()
+    if d.cy < 1 then d.cy = 1 end
+    if d.cy > n then d.cy = n end
+    local len = #d.buf:line(d.cy)
+    if d.cx < 1 then d.cx = 1 end
+    if d.cx > len + 1 then d.cx = len + 1 end
+    if d.my then
+        if d.my > n then d.my = n end
+        local ml = #d.buf:line(d.my)
+        if d.mx > ml + 1 then d.mx = ml + 1 end
+    end
+end
+
+-- Keep the cursor on screen, scrolling as little as possible.
+function Editor:scroll_to_cursor()
+    local d = self.doc
+    self:clamp_cursor()
+    local rows, _, w = self:geometry()
+    local count = d.buf:count()
+    if d.top_y > count then d.top_y = count end
+    if d.top_y < 1 then d.top_y = 1 end
+    if not self.settings.wrap then
+        d.top_seg = 1
+        if d.cy < d.top_y then d.top_y = d.cy end
+        if d.cy > d.top_y + rows - 1 then d.top_y = d.cy - rows + 1 end
+        local col = tu.col_of(d.buf:line(d.cy), d.cx, self.settings.tab_width)
+        local margin = math.min(8, w // 4)
+        if col < d.left then d.left = math.max(0, col - margin) end
+        if col >= d.left + w then d.left = col - w + 1 + margin end
+        return
+    end
+    d.left = 0
+    local _, cseg = self:cursor_cell(w)
+    local tsegs = self:line_rows(d.top_y, w)
+    if d.top_seg > tsegs then d.top_seg = tsegs end
+    if d.top_seg < 1 then d.top_seg = 1 end
+    if d.cy < d.top_y or (d.cy == d.top_y and cseg < d.top_seg) then
+        d.top_y, d.top_seg = d.cy, cseg
+        return
+    end
+    if d.cy - d.top_y >= rows then
+        d.top_y, d.top_seg = d.cy - rows + 1, 1
+    end
+    local r = self:cursor_row()
+    if r and r >= rows then
+        d.top_y, d.top_seg = self:step_rows(d.top_y, d.top_seg, r - rows + 1, w)
+    end
+end
+
+-- Put the cursor's line at screen row r (0-based) when the file allows.
+function Editor:place_cursor_row(r)
+    local d = self.doc
+    local _, _, w = self:geometry()
+    local _, cseg = self:cursor_cell(w)
+    d.top_y, d.top_seg = self:step_rows(d.cy, cseg, -r, w)
+end
+
+-- ── Selection ────────────────────────────────────────────────────────────────
+
+local function before(y1, x1, y2, x2)
+    return y1 < y2 or (y1 == y2 and x1 < x2)
+end
+
+-- Ordered selection (y1, x1, y2, x2), or nil when nothing is selected.
+function Editor:selection()
+    local d = self.doc
+    if not d.my then return nil end
+    if d.my == d.cy and d.mx == d.cx then return nil end
+    if before(d.my, d.mx, d.cy, d.cx) then return d.my, d.mx, d.cy, d.cx end
+    return d.cy, d.cx, d.my, d.mx
+end
+
+function Editor:selected_text()
+    local y1, x1, y2, x2 = self:selection()
+    if not y1 then return nil end
+    return self.doc.buf:text(y1, x1, y2, x2)
+end
+
+function Editor:set_mark(sticky)
+    local d = self.doc
+    d.my, d.mx, d.sticky = d.cy, d.cx, sticky
+end
+
+function Editor:clear_mark()
+    local d = self.doc
+    d.my, d.mx, d.sticky = nil, nil, false
+end
+
+-- Lines a line command works on: the selection's (a selection ending at
+-- column 1 leaves that line out), else the cursor's.
+function Editor:sel_lines()
+    local y1, x1, y2, x2 = self:selection()
+    if not y1 then return self.doc.cy, self.doc.cy end
+    if y2 > y1 and x2 == 1 then y2 = y2 - 1 end
+    return y1, y2
+end
+
+-- ── Editing helpers ──────────────────────────────────────────────────────────
+
+function Editor:can_edit()
+    local d = self.doc
+    if d.readonly or d.buf.readonly then
+        self:error("Read-only: this file is too big to edit")
+        return false
+    end
+    return true
+end
+
+-- Run fn as one undo group of the given kind.
+function Editor:change(kind, fn)
+    local d = self.doc
+    d.buf:begin(kind, d.cy, d.cx)
+    local ok, err = pcall(fn)
+    d.buf:finish(d.cy, d.cx)
+    if not ok then error(err, 0) end
+end
+
+-- Delete the selection (inside a change). Returns true when there was one.
+function Editor:delete_selection()
+    local y1, x1, y2, x2 = self:selection()
+    if not y1 then return false end
+    local d = self.doc
+    d.buf:delete(y1, x1, y2, x2)
+    d.cy, d.cx = y1, x1
+    self:clear_mark()
+    return true
+end
+
+function Editor:insert_at_cursor(text)
+    local d = self.doc
+    d.cy, d.cx = d.buf:insert(d.cy, d.cx, text)
+end
+
+function Editor:indent_unit()
+    if self.settings.expand_tabs then return string.rep(" ", self.settings.tab_width) end
+    return "\t"
+end
+
+-- ── Commands ─────────────────────────────────────────────────────────────────
+
+local CMDS, ORDER, KEYMAP = {}, {}, {}
+Editor.CMDS, Editor.ORDER, Editor.KEYMAP = CMDS, ORDER, KEYMAP
+
+-- opts.vert: keeps the sticky column; opts.nav: moves the cursor (a
+-- transient selection goes, a sticky mark extends); opts.ro: allowed in a
+-- read-only document.
+local function cmd(id, name, fn, opts)
+    opts = opts or {}
+    CMDS[id] = { id = id, name = name, fn = fn, keys = {}, vert = opts.vert,
+                 nav = opts.nav, edit = opts.edit, label = opts.label,
+                 hidden = opts.hidden }
+    ORDER[#ORDER + 1] = id
+end
+
+local function bind(id, ...)
+    for _, k in ipairs({ ... }) do
+        KEYMAP[k] = id
+        local c = CMDS[id]
+        c.keys[#c.keys + 1] = k
+    end
+end
+
+local KEY_LABEL = {
+    home = "Home", ["end"] = "End", pgup = "PgUp", pgdn = "PgDn",
+    insert = "Ins", up = "Up", down = "Down", left = "Left", right = "Right",
+    enter = "Enter", bksp = "Bksp", del = "Del", tab = "Tab", esc = "Esc",
+    space = "Space",
+}
+function Editor.key_label(k)
+    local prefix = ""
+    while true do
+        local m, rest = k:match("^([CAS])%-(.+)$")
+        if not m then break end
+        prefix = prefix .. (m == "C" and "Ctrl+" or m == "A" and "Alt+" or "Shift+")
+        k = rest
+    end
+    local name = KEY_LABEL[k]
+    if not name then
+        if k:match("^f%d$") then name = k:upper()
+        else name = k:upper() end
+    end
+    return prefix .. name
+end
+
+function Editor.cmd_keys(id)
+    local c = CMDS[id]
+    local out = {}
+    for i, k in ipairs(c.keys) do
+        if i > 2 then break end
+        out[#out + 1] = Editor.key_label(k)
+    end
+    return table.concat(out, " ")
+end
+
+-- ── Movement ──
+
+local function move_left(ed)
+    local d = ed.doc
+    local y1, x1 = ed:selection()
+    if y1 and not d.sticky then d.cy, d.cx = y1, x1; return end
+    if d.cx > 1 then d.cx = tu.prev_pos(d.buf:line(d.cy), d.cx)
+    elseif d.cy > 1 then d.cy = d.cy - 1; d.cx = #d.buf:line(d.cy) + 1 end
+end
+
+local function move_right(ed)
+    local d = ed.doc
+    local y1, _, y2, x2 = ed:selection()
+    if y1 and not d.sticky then d.cy, d.cx = y2, x2; return end
+    local line = d.buf:line(d.cy)
+    if d.cx <= #line then d.cx = tu.next_pos(line, d.cx)
+    elseif d.cy < d.buf:count() then d.cy = d.cy + 1; d.cx = 1 end
+end
+
+-- Up/down by n screen rows, keeping the display column.
+function Editor:move_vert(n)
+    local d = self.doc
+    local _, _, w = self:geometry()
+    local tabw = self.settings.tab_width
+    local count = d.buf:count()
+    if not self.settings.wrap then
+        local col = tu.col_of(d.buf:line(d.cy), d.cx, tabw)
+        if d.want == nil then d.want = col end
+        local ny = d.cy + n
+        if ny < 1 then
+            if d.cy == 1 then d.cx = 1; d.want = nil; return end
+            ny = 1
+        elseif ny > count then
+            if d.cy == count then d.cx = #d.buf:line(d.cy) + 1; d.want = nil; return end
+            ny = count
+        end
+        d.cy = ny
+        d.cx = tu.x_of_col(d.buf:line(ny), d.want, tabw)
+        return
+    end
+    local _, s, c = self:cursor_cell(w)
+    if d.want == nil then d.want = c end
+    local y, sg = self:step_rows(d.cy, s, n, w)
+    if y == d.cy and sg == s then
+        if n < 0 then d.cx = 1 else d.cx = #d.buf:line(d.cy) + 1 end
+        d.want = nil
+        return
+    end
+    local segs, info = self:segs(y, w)
+    local start = segs[sg]
+    local seg_end = segs[sg + 1] or info.n
+    local target = start + d.want
+    if sg < #segs and target >= seg_end then target = seg_end - 1 end
+    if target > info.n then target = info.n end
+    d.cy = y
+    d.cx = tu.x_of_col(d.buf:line(y), target, tabw)
+end
+
+function Editor:page(dir)
+    local d = self.doc
+    local rows, _, w = self:geometry()
+    local r = self:cursor_row() or 0
+    if r >= rows then r = rows - 1 end
+    local step = math.max(1, rows - 2)
+    self:move_vert(dir * step)
+    -- page the view too: the cursor keeps its screen row
+    d.top_y, d.top_seg = self:step_rows(d.top_y, d.top_seg, dir * step, w)
+    local nr = self:cursor_row()
+    if not nr or nr >= rows then self:place_cursor_row(r) end
+end
+
+local function smart_home(ed)
+    local d = ed.doc
+    local line = d.buf:line(d.cy)
+    local ind = #tu.indent_of(line) + 1
+    if d.cx == ind then d.cx = 1 else d.cx = ind end
+end
+
+cmd("left", "Cursor left", move_left, { nav = true, hidden = true })
+cmd("right", "Cursor right", move_right, { nav = true, hidden = true })
+cmd("up", "Cursor up", function(ed) ed:move_vert(-1) end, { nav = true, vert = true, hidden = true })
+cmd("down", "Cursor down", function(ed) ed:move_vert(1) end, { nav = true, vert = true, hidden = true })
+cmd("word_left", "Word left", function(ed)
+    local d = ed.doc
+    if d.cx == 1 and d.cy > 1 then d.cy = d.cy - 1; d.cx = #d.buf:line(d.cy) + 1
+    else d.cx = tu.prev_word(d.buf:line(d.cy), d.cx) end
+end, { nav = true })
+cmd("word_right", "Word right", function(ed)
+    local d = ed.doc
+    local line = d.buf:line(d.cy)
+    if d.cx > #line and d.cy < d.buf:count() then d.cy = d.cy + 1; d.cx = 1
+    else d.cx = tu.next_word(line, d.cx) end
+end, { nav = true })
+cmd("home", "Start of line", smart_home, { nav = true })
+cmd("end", "End of line", function(ed) ed.doc.cx = #ed.doc.buf:line(ed.doc.cy) + 1 end, { nav = true })
+cmd("page_up", "Page up", function(ed) ed:page(-1) end, { nav = true, vert = true })
+cmd("page_down", "Page down", function(ed) ed:page(1) end, { nav = true, vert = true })
+cmd("top", "Start of file", function(ed) ed.doc.cy, ed.doc.cx = 1, 1 end, { nav = true })
+cmd("bottom", "End of file", function(ed)
+    local d = ed.doc
+    d.cy = d.buf:count(); d.cx = #d.buf:line(d.cy) + 1
+end, { nav = true })
+
+bind("left", "left")
+bind("right", "right")
+bind("up", "up")
+bind("down", "down")
+bind("word_left", "C-left")
+bind("word_right", "C-right")
+bind("home", "home", "A-left")
+bind("end", "end", "A-right")
+bind("page_up", "pgup", "C-up")
+bind("page_down", "pgdn", "C-down")
+bind("top", "C-home", "A-\\", "C-S-up")
+bind("bottom", "C-end", "A-/", "C-S-down")
+
+-- ── Selection ──
+
+cmd("mark", "Set mark (select by moving)", function(ed)
+    local d = ed.doc
+    if d.my and d.sticky then
+        ed:clear_mark()
+        ed:message("Mark unset")
+    else
+        ed:set_mark(true)
+        ed:message("Mark set: move to select, Esc to cancel")
+    end
+end, { ro = true })
+bind("mark", "C-space", "C-6", "C-b", "A-a")
+
+cmd("select_all", "Select all", function(ed)
+    local d = ed.doc
+    d.my, d.mx, d.sticky = 1, 1, false
+    d.cy = d.buf:count(); d.cx = #d.buf:line(d.cy) + 1
+end)
+bind("select_all", "C-a")
+
+cmd("select_line", "Select line", function(ed)
+    local d = ed.doc
+    local y1, y2 = ed:sel_lines()
+    d.my, d.mx, d.sticky = y1, 1, true
+    if y2 < d.buf:count() then d.cy, d.cx = y2 + 1, 1
+    else d.cy, d.cx = y2, #d.buf:line(y2) + 1 end
+end)
+
+-- ── Typing ──
+
+function Editor:type_char(ch)
+    if not self:can_edit() then return end
+    local d = self.doc
+    local buf = d.buf
+    local sel = self:selection()
+    local line = buf:line(d.cy)
+    local prev = d.cx > 1 and line:sub(d.cx - 1, d.cx - 1) or ""
+    if sel or self.last_cmd ~= "type" or ((ch == " " or ch == "\t") and prev ~= " " and prev ~= "\t") then
+        buf:seal()
+    end
+    buf:begin(sel and "edit" or "type", d.cy, d.cx)
+    if sel then self:delete_selection(); line = buf:line(d.cy) end
+    if self.overwrite and d.cx <= #line then
+        buf:delete(d.cy, d.cx, d.cy, tu.next_pos(line, d.cx))
+    end
+    -- a closing bracket typed on a line of only indentation dedents it
+    if (ch == "}" or ch == "]") and self.settings.auto_indent and not d.lang.plain and
+       not d.lang.markdown then
+        local before = line:sub(1, d.cx - 1)
+        if before ~= "" and before:match("^[ \t]+$") and d.cx == #line + 1 then
+            local new
+            if before:sub(-1) == "\t" then new = before:sub(1, -2)
+            else new = before:sub(1, math.max(0, #before - self.settings.tab_width)) end
+            buf:delete(d.cy, 1, d.cy, d.cx)
+            buf:insert(d.cy, 1, new)
+            d.cx = #new + 1
+        end
+    end
+    self:insert_at_cursor(ch)
+    buf:finish(d.cy, d.cx)
+end
+
+-- Insert text typed or pasted as one change.
+function Editor:insert_text(text)
+    if not self:can_edit() then return end
+    self:change("edit", function()
+        self:delete_selection()
+        self:insert_at_cursor(text)
+    end)
+end
+
+cmd("newline", "New line", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    ed:change("edit", function()
+        ed:delete_selection()
+        local buf = d.buf
+        local line = buf:line(d.cy)
+        if not ed.settings.auto_indent then
+            ed:insert_at_cursor("\n")
+            return
+        end
+        local before = line:sub(1, d.cx - 1)
+        local after = line:sub(d.cx)
+        local indent = tu.indent_of(before)
+        local extra = ""
+        for _, pat in ipairs(d.lang.indent_after or {}) do
+            if before:find(pat) then extra = ed:indent_unit(); break end
+        end
+        -- drop the spaces around the split: the new line gets the indent
+        local lead = #after:match("^[ \t]*")
+        if lead > 0 then buf:delete(d.cy, d.cx, d.cy, d.cx + lead) end
+        -- a line of only indentation is left empty
+        if before:match("^[ \t]+$") then
+            buf:delete(d.cy, 1, d.cy, d.cx)
+            d.cx = 1
+            indent = before
+        end
+        local closer = after:match("^%s*([%)%]}])")
+        if extra ~= "" and closer then
+            -- {|} -> the closer goes on a line of its own
+            ed:insert_at_cursor("\n" .. indent .. extra)
+            local cy, cx = d.cy, d.cx
+            ed:insert_at_cursor("\n" .. indent)
+            d.cy, d.cx = cy, cx
+        else
+            ed:insert_at_cursor("\n" .. indent .. extra)
+        end
+    end)
+end)
+bind("newline", "enter")
+
+cmd("tab", "Indent / insert tab", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, _, y2 = ed:selection()
+    if y1 and y2 > y1 then return ed:run("indent") end
+    ed:change("edit", function()
+        ed:delete_selection()
+        if ed.settings.expand_tabs then
+            local col = tu.col_of(d.buf:line(d.cy), d.cx, ed.settings.tab_width)
+            local tw = ed.settings.tab_width
+            ed:insert_at_cursor(string.rep(" ", tw - col % tw))
+        else
+            ed:insert_at_cursor("\t")
+        end
+    end)
+end, { hidden = true })
+bind("tab", "tab")
+
+local function indent_lines(ed, dir)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, y2 = ed:sel_lines()
+    local unit = ed:indent_unit()
+    local tw = ed.settings.tab_width
+    ed:change("edit", function()
+        for y = y1, y2 do
+            local line = d.buf:line(y)
+            if dir > 0 then
+                if line ~= "" then
+                    d.buf:insert(y, 1, unit)
+                    if y == d.cy and d.cx > 1 then d.cx = d.cx + #unit end
+                    if y == d.my and d.mx > 1 then d.mx = d.mx + #unit end
+                end
+            else
+                local n = 0
+                if line:sub(1, 1) == "\t" then n = 1
+                else
+                    while n < tw and line:sub(n + 1, n + 1) == " " do n = n + 1 end
+                end
+                if n > 0 then
+                    d.buf:delete(y, 1, y, n + 1)
+                    if y == d.cy then d.cx = math.max(1, d.cx - n) end
+                    if y == d.my then d.mx = math.max(1, d.mx - n) end
+                end
+            end
+        end
+    end)
+end
+cmd("indent", "Indent lines", function(ed) indent_lines(ed, 1) end)
+cmd("unindent", "Unindent lines", function(ed) indent_lines(ed, -1) end)
+bind("unindent", "C-tab", "A-tab", "A-[")
+
+cmd("backspace", "Delete back", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    if ed:selection() then
+        ed:change("edit", function() ed:delete_selection() end)
+        return
+    end
+    if ed.last_cmd ~= "backspace" then buf:seal() end
+    buf:begin("bksp", d.cy, d.cx)
+    local line = buf:line(d.cy)
+    if d.cx > 1 then
+        local before = line:sub(1, d.cx - 1)
+        local px
+        if ed.settings.expand_tabs and before:match("^ +$") then
+            local tw = ed.settings.tab_width
+            local n = #before % tw
+            if n == 0 then n = tw end
+            px = d.cx - n
+        else
+            px = tu.prev_pos(line, d.cx)
+        end
+        buf:delete(d.cy, px, d.cy, d.cx)
+        d.cx = px
+    elseif d.cy > 1 then
+        local plen = #buf:line(d.cy - 1)
+        buf:delete(d.cy - 1, plen + 1, d.cy, 1)
+        d.cy, d.cx = d.cy - 1, plen + 1
+    end
+    buf:finish(d.cy, d.cx)
+end, { hidden = true })
+bind("backspace", "bksp")
+
+cmd("delete", "Delete forward", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    if ed:selection() then
+        ed:change("edit", function() ed:delete_selection() end)
+        return
+    end
+    if ed.last_cmd ~= "delete" then buf:seal() end
+    buf:begin("del", d.cy, d.cx)
+    local line = buf:line(d.cy)
+    if d.cx <= #line then
+        buf:delete(d.cy, d.cx, d.cy, tu.next_pos(line, d.cx))
+    elseif d.cy < buf:count() then
+        buf:delete(d.cy, d.cx, d.cy + 1, 1)
+    end
+    buf:finish(d.cy, d.cx)
+end, { hidden = true })
+bind("delete", "del")
+
+cmd("delete_word_left", "Delete word back", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    if ed:selection() then return ed:run("backspace") end
+    ed:change("edit", function()
+        if d.cx == 1 then
+            if d.cy > 1 then
+                local plen = #d.buf:line(d.cy - 1)
+                d.buf:delete(d.cy - 1, plen + 1, d.cy, 1)
+                d.cy, d.cx = d.cy - 1, plen + 1
+            end
+            return
+        end
+        local px = tu.prev_word(d.buf:line(d.cy), d.cx)
+        d.buf:delete(d.cy, px, d.cy, d.cx)
+        d.cx = px
+    end)
+end)
+bind("delete_word_left", "C-bksp", "A-bksp")
+
+cmd("delete_word_right", "Delete word forward", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    if ed:selection() then return ed:run("delete") end
+    ed:change("edit", function()
+        local line = d.buf:line(d.cy)
+        if d.cx > #line then
+            if d.cy < d.buf:count() then d.buf:delete(d.cy, d.cx, d.cy + 1, 1) end
+            return
+        end
+        d.buf:delete(d.cy, d.cx, d.cy, tu.next_word(line, d.cx))
+    end)
+end)
+bind("delete_word_right", "C-del", "A-del")
+
+cmd("delete_to_end", "Delete to end of line", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    ed:change("edit", function()
+        local len = #d.buf:line(d.cy)
+        if d.cx <= len then d.buf:delete(d.cy, d.cx, d.cy, len + 1)
+        elseif d.cy < d.buf:count() then d.buf:delete(d.cy, d.cx, d.cy + 1, 1) end
+    end)
+end)
+
+cmd("overwrite", "Insert / overwrite mode", function(ed)
+    ed.overwrite = not ed.overwrite
+    ed:message(ed.overwrite and "Overwrite mode" or "Insert mode")
+end, { ro = true })
+bind("overwrite", "insert")
+
+-- ── Clipboard ──
+
+function Editor:set_clip(text, linewise, append)
+    if append and self.clip.linewise and linewise then
+        self.clip.text = self.clip.text .. text
+    else
+        self.clip = { text = text, linewise = linewise }
+    end
+    self.clip_dirty = true
+end
+
+local function count_lines(text)
+    local n = 1
+    for _ in text:gmatch("\n") do n = n + 1 end
+    return n
+end
+
+cmd("cut", "Cut (line when nothing selected)", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    local sel = ed:selected_text()
+    if sel then
+        ed:change("edit", function() ed:delete_selection() end)
+        ed:set_clip(sel, false)
+        ed:message("Cut " .. #sel .. " bytes")
+        return
+    end
+    local append = ed.last_cmd == "cut" and ed.cut_version == buf.version and ed.cut_y == d.cy
+    local text
+    ed:change("edit", function()
+        local n = buf:count()
+        local line = buf:line(d.cy)
+        if d.cy < n then
+            buf:delete(d.cy, 1, d.cy + 1, 1)
+            text = line .. "\n"
+        elseif d.cy > 1 then
+            buf:delete(d.cy - 1, #buf:line(d.cy - 1) + 1, d.cy, #line + 1)
+            d.cy = d.cy - 1
+            text = line .. "\n"
+        else
+            buf:delete(1, 1, 1, #line + 1)
+            text = line .. "\n"
+        end
+        d.cx = 1
+    end)
+    ed:set_clip(text, true, append)
+    ed.cut_version, ed.cut_y = buf.version, d.cy
+    local n = count_lines(ed.clip.text) - 1
+    ed:message(n == 1 and "Cut 1 line" or ("Cut " .. n .. " lines"))
+end)
+bind("cut", "C-x", "C-k")
+
+cmd("copy", "Copy (line when nothing selected)", function(ed)
+    local d = ed.doc
+    local sel = ed:selected_text()
+    if sel then
+        ed:set_clip(sel, false)
+        ed:clear_mark()
+        ed:message("Copied " .. #sel .. " bytes")
+        return
+    end
+    ed:set_clip(d.buf:line(d.cy) .. "\n", true)
+    ed:message("Copied line")
+end, { ro = true })
+bind("copy", "C-c", "A-6")
+
+cmd("paste", "Paste", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local clip = ed.clip
+    if clip.text == "" then ed:message("Clipboard is empty"); return end
+    ed:change("edit", function()
+        local had = ed:delete_selection()
+        if clip.linewise and not had then
+            local col = d.cx
+            d.buf:insert(d.cy, 1, clip.text)
+            d.cy = d.cy + count_lines(clip.text) - 1
+            d.cx = math.min(col, #d.buf:line(d.cy) + 1)
+        else
+            ed:insert_at_cursor(clip.text)
+        end
+    end)
+end)
+bind("paste", "C-v", "C-u")
+
+cmd("duplicate", "Duplicate line / selection", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local sel = ed:selected_text()
+    ed:change("edit", function()
+        if sel then
+            local _, _, y2, x2 = ed:selection()
+            d.buf:insert(y2, x2, sel)
+            d.my, d.mx = y2, x2
+            d.cy, d.cx = Buffer.end_of(y2, x2, sel)
+            d.sticky = false
+        else
+            d.buf:insert(d.cy, #d.buf:line(d.cy) + 1, "\n" .. d.buf:line(d.cy))
+            d.cy = d.cy + 1
+        end
+    end)
+end)
+bind("duplicate", "C-d")
+
+local function move_lines(ed, dir)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, y2 = ed:sel_lines()
+    local n = d.buf:count()
+    if (dir < 0 and y1 == 1) or (dir > 0 and y2 == n) then return end
+    ed:change("edit", function()
+        if dir < 0 then
+            local above = d.buf:line(y1 - 1)
+            d.buf:delete(y1 - 1, 1, y1, 1)
+            d.buf:insert(y2 - 1, #d.buf:line(y2 - 1) + 1, "\n" .. above)
+        else
+            local below = d.buf:line(y2 + 1)
+            d.buf:delete(y2, #d.buf:line(y2) + 1, y2 + 1, #below + 1)
+            d.buf:insert(y1, 1, below .. "\n")
+        end
+        d.cy = d.cy + dir
+        if d.my then d.my = d.my + dir end
+    end)
+end
+cmd("move_up", "Move line up", function(ed) move_lines(ed, -1) end)
+cmd("move_down", "Move line down", function(ed) move_lines(ed, 1) end)
+bind("move_up", "A-up", "A-S-up")
+bind("move_down", "A-down", "A-S-down")
+
+-- ── Undo ──
+
+cmd("undo", "Undo", function(ed)
+    local d = ed.doc
+    if not d.buf:can_undo() then ed:message("Nothing to undo"); return end
+    local y, x = d.buf:undo()
+    ed:clear_mark()
+    d.cy, d.cx = y, x
+    ed:message("Undone")
+end)
+bind("undo", "C-z", "A-u")
+
+cmd("redo", "Redo", function(ed)
+    local d = ed.doc
+    if not d.buf:can_redo() then ed:message("Nothing to redo"); return end
+    local y, x = d.buf:redo()
+    ed:clear_mark()
+    d.cy, d.cx = y, x
+    ed:message("Redone")
+end)
+bind("redo", "C-y", "C-S-z", "A-e")
+
+-- ── Search ──
+
+-- Find needle in line from byte init. Returns s, e (inclusive) or nil, and
+-- an error for a bad pattern.
+function Editor:find_in(line, needle, init, back)
+    local opts = self.search
+    local hay, pat = line, needle
+    local plain = not opts.pattern
+    if plain and not opts.case then hay, pat = line:lower(), needle:lower() end
+    local function ok_word(s, e)
+        if not opts.word then return true end
+        return not tu.is_word_byte(line:byte(s - 1)) and not tu.is_word_byte(line:byte(e + 1))
+    end
+    if not back then
+        local i = init
+        while i <= #hay + 1 do
+            local okp, s, e = pcall(string.find, hay, pat, i, plain)
+            if not okp then return nil, nil, "bad pattern" end
+            if not s then return nil end
+            if e >= s and ok_word(s, e) then return s, e end
+            i = s + 1
+        end
+        return nil
+    end
+    -- backwards: the last match that starts before init
+    local best_s, best_e
+    local i = 1
+    while i < init do
+        local okp, s, e = pcall(string.find, hay, pat, i, plain)
+        if not okp then return nil, nil, "bad pattern" end
+        if not s or s >= init then break end
+        if e >= s and ok_word(s, e) then best_s, best_e = s, e end
+        i = s + 1
+    end
+    return best_s, best_e
+end
+
+-- Next match from (y, x); wraps once. Returns y, s, e, wrapped.
+function Editor:find_next(needle, y, x, back)
+    local buf = self.doc.buf
+    local n = buf:count()
+    if not back then
+        for k = 0, n do
+            local yy = y + k
+            local wrapped = false
+            if yy > n then yy = yy - n; wrapped = true end
+            local init = (k == 0) and x or 1
+            if k == n then
+                -- back on the first line: only before x
+                local s, e, err = self:find_in(buf:line(yy), needle, 1)
+                if err then return nil, err end
+                if s and s < x then return yy, s, e, true end
+                return nil
+            end
+            local s, e, err = self:find_in(buf:line(yy), needle, init)
+            if err then return nil, err end
+            if s then return yy, s, e, wrapped end
+        end
+        return nil
+    end
+    for k = 0, n do
+        local yy = y - k
+        local wrapped = false
+        if yy < 1 then yy = yy + n; wrapped = true end
+        local line = buf:line(yy)
+        local init = (k == 0) and x or #line + 2
+        if k == n then
+            local s, e, err = self:find_in(line, needle, #line + 2, true)
+            if err then return nil, err end
+            if s and s >= x then return yy, s, e, true end
+            return nil
+        end
+        local s, e, err = self:find_in(line, needle, init, true)
+        if err then return nil, err end
+        if s then return yy, s, e, wrapped end
+    end
+    return nil
+end
+
+function Editor:select_match(y, s, e)
+    local d = self.doc
+    d.my, d.mx, d.sticky = y, s, false
+    d.cy, d.cx = y, e + 1
+    self.search.active = true
+end
+
+function Editor:do_find(back)
+    local needle = self.search.text
+    if not needle or needle == "" then return self:run("find") end
+    local d = self.doc
+    local y, x = d.cy, d.cx
+    local y1, x1 = self:selection()
+    if back then
+        if y1 then y, x = y1, x1 end
+    end
+    local fy, s, e, wrapped = self:find_next(needle, y, x, back)
+    if not fy then
+        if s then self:error("Bad pattern: " .. needle) else self:error("Not found: " .. needle) end
+        return false
+    end
+    self:select_match(fy, s, e)
+    if wrapped then self:message("Search wrapped") else self.msg = nil end
+    return true
+end
+
+function Editor:search_toggles()
+    local s = self.search
+    return {
+        { keys = { "C-e", "A-c" }, label = "Aa", get = function() return s.case end,
+          set = function(v) s.case = v end },
+        { keys = { "C-r", "A-r" }, label = ".*", get = function() return s.pattern end,
+          set = function(v) s.pattern = v end },
+        { keys = { "C-t", "A-w" }, label = "W", get = function() return s.word end,
+          set = function(v) s.word = v end },
+    }
+end
+
+cmd("find", "Find", function(ed)
+    local sel = ed:selected_text()
+    local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
+    local text = ed.host.prompt("Find:", default, {
+        history = ed.hist.find, toggles = ed:search_toggles(), select = true })
+    if not text then return end
+    if text == "" then text = ed.search.text end
+    if not text or text == "" then return end
+    ed.search.text = text
+    push_hist(ed.hist.find, text)
+    ed.state_dirty = true
+    local d = ed.doc
+    -- from the end of the selection: a selected match is the one before
+    local y1, _, y2, x2 = ed:selection()
+    if y1 then d.cy, d.cx = y2, x2 end
+    ed:clear_mark()
+    ed:do_find(false)
+end, { ro = true })
+bind("find", "C-f", "C-w")
+
+cmd("find_next", "Find next", function(ed) ed:do_find(false) end, { ro = true })
+cmd("find_prev", "Find previous", function(ed) ed:do_find(true) end, { ro = true })
+bind("find_next", "C-g", "f6", "A-n")
+bind("find_prev", "C-S-g", "f7", "A-p")
+
+-- Expand %0-%9 in a pattern replacement.
+local function expand(repl, caps, whole)
+    return (repl:gsub("%%(.)", function(c)
+        if c == "0" then return whole end
+        local n = tonumber(c)
+        if n then return caps[n] or "" end
+        return c
+    end))
+end
+
+cmd("replace", "Replace", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local sel = ed:selected_text()
+    local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
+    local needle = ed.host.prompt("Replace:", default, {
+        history = ed.hist.find, toggles = ed:search_toggles(), select = true })
+    if not needle or needle == "" then return end
+    local repl = ed.host.prompt("With:", ed.search.repl or "", { history = ed.hist.replace })
+    if not repl then return end
+    ed.search.text, ed.search.repl = needle, repl
+    push_hist(ed.hist.find, needle)
+    push_hist(ed.hist.replace, repl)
+    ed.state_dirty = true
+    local y1, x1 = ed:selection()
+    if y1 then d.cy, d.cx = y1, x1 end
+    ed:clear_mark()
+    local buf = d.buf
+    local count = 0
+    local all = false
+    local start_y, start_x = d.cy, d.cx
+    local y, x = start_y, start_x
+    local wrapped_once = false
+    local bad = false
+    buf:begin("replace", d.cy, d.cx)
+    while true do
+        local fy, s, e, wrapped = ed:find_next(needle, y, x, false)
+        if not fy then
+            if s then ed:error("Bad pattern: " .. needle); bad = true end
+            break
+        end
+        if wrapped then
+            if wrapped_once then break end   -- all the way round
+            wrapped_once = true
+        end
+        -- back past where we began: done
+        if wrapped_once and (fy > start_y or (fy == start_y and s >= start_x)) then break end
+        local answer = "y"
+        if not all then
+            ed:select_match(fy, s, e)
+            ed:scroll_to_cursor()
+            answer = ed.host.ask("Replace this match?", {
+                { "y", "Yes" }, { "n", "No" }, { "a", "All" }, { "q", "Stop" } })
+            ed:clear_mark()
+        end
+        if answer == "a" then all = true; answer = "y" end
+        if answer == "y" then
+            local line = buf:line(fy)
+            local text = repl
+            if ed.search.pattern then
+                local caps = { select(3, line:find(needle, s)) }
+                text = expand(repl, caps, line:sub(s, e))
+            end
+            buf:delete(fy, s, fy, e + 1)
+            buf:insert(fy, s, text)
+            count = count + 1
+            -- matches before the start, on its line, move it
+            if wrapped_once and fy == start_y then start_x = start_x + #text - (e - s + 1) end
+            y, x = fy, s + #text
+            d.cy, d.cx = y, x
+        elseif answer == "n" then
+            y, x = fy, e + 1
+            d.cy, d.cx = y, x
+        else
+            break
+        end
+    end
+    buf:finish(d.cy, d.cx)
+    if not bad then
+        ed:message(count == 1 and "Replaced 1 match" or ("Replaced " .. count .. " matches"))
+    end
+end)
+bind("replace", "C-r", "C-h", "A-r")
+
+cmd("clear_search", "Clear search highlight", function(ed)
+    ed.search.active = false
+end, { ro = true })
+
+-- ── Go to ──
+
+cmd("goto", "Go to line", function(ed)
+    local d = ed.doc
+    local text = ed.host.prompt("Go to line[:column]:", "", { history = ed.hist["goto"] })
+    if not text or text == "" then return end
+    push_hist(ed.hist["goto"], text)
+    local n = d.buf:count()
+    local ls, cs = text:match("^%s*([%-%+]?%d+)%s*[:, ]?%s*(%d*)%s*$")
+    if text:match("^%s*%$%s*$") or text:match("^%s*end%s*$") then ls, cs = tostring(n), "" end
+    if not ls then ed:error("Not a line number: " .. text); return end
+    local line = tonumber(ls)
+    if ls:sub(1, 1) == "+" then line = d.cy + line
+    elseif line < 0 then line = n + 1 + line end
+    if line < 1 then line = 1 end
+    if line > n then line = n end
+    d.cy = line
+    d.cx = 1
+    local col = tonumber(cs)
+    if col and col > 0 then d.cx = tu.x_of_col(d.buf:line(line), col - 1, ed.settings.tab_width) end
+    ed:clear_mark()
+    -- show the line a third of the way down, not on the bottom row
+    ed:scroll_to_cursor()
+    ed:place_cursor_row(ed.rows // 3)
+end, { ro = true })
+bind("goto", "C-l", "C-_", "A-g")
+
+local OPEN, CLOSE = { ["("] = ")", ["["] = "]", ["{"] = "}" }, { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+
+-- Position of the bracket matching the one at (y, x), or nil.
+function Editor:match_bracket(y, x)
+    local buf = self.doc.buf
+    local line = buf:line(y)
+    local c = line:sub(x, x)
+    local dir, want
+    if OPEN[c] then dir, want = 1, OPEN[c]
+    elseif CLOSE[c] then dir, want = -1, CLOSE[c]
+    else return nil end
+    local depth = 0
+    local limit = 3000
+    local n = buf:count()
+    while y >= 1 and y <= n and limit > 0 do
+        line = buf:line(y)
+        local i = x
+        while i >= 1 and i <= #line do
+            local ch = line:sub(i, i)
+            if ch == c then depth = depth + 1
+            elseif ch == want then
+                depth = depth - 1
+                if depth == 0 then return y, i end
+            end
+            i = i + dir
+        end
+        y = y + dir
+        limit = limit - 1
+        if dir > 0 then x = 1 else x = #buf:line(y) end
+    end
+    return nil
+end
+
+-- The bracket at the cursor or just before it.
+function Editor:bracket_at_cursor()
+    local d = self.doc
+    local line = d.buf:line(d.cy)
+    local c = line:sub(d.cx, d.cx)
+    if OPEN[c] or CLOSE[c] then return d.cy, d.cx end
+    c = line:sub(d.cx - 1, d.cx - 1)
+    if d.cx > 1 and (OPEN[c] or CLOSE[c]) then return d.cy, d.cx - 1 end
+end
+
+cmd("match_bracket", "Go to matching bracket", function(ed)
+    local by, bx = ed:bracket_at_cursor()
+    if not by then ed:message("No bracket here"); return end
+    local y, x = ed:match_bracket(by, bx)
+    if not y then ed:error("No matching bracket"); return end
+    ed.doc.cy, ed.doc.cx = y, x
+end, { nav = true })
+bind("match_bracket", "C-]", "A-]")
+
+-- ── Text transforms ──
+
+cmd("comment", "Comment / uncomment lines", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local lc = d.lang.line_comment
+    local open, close
+    if not lc then
+        if d.lang.block then open, close = d.lang.block[1] .. " ", " " .. d.lang.block[2]
+        else ed:error("No comments in " .. d.lang.name); return end
+    end
+    local y1, y2 = ed:sel_lines()
+    local buf = d.buf
+    -- uncomment when every non-blank line is commented
+    local all = true
+    local min_ind = HUGE
+    for y = y1, y2 do
+        local line = buf:line(y)
+        if line:match("%S") then
+            local ind = #tu.indent_of(line)
+            if ind < min_ind then min_ind = ind end
+            local rest = line:sub(ind + 1)
+            if lc then
+                if rest:sub(1, #lc) ~= lc then all = false end
+            elseif rest:sub(1, #open - 1) ~= open:sub(1, -2) then
+                all = false
+            end
+        end
+    end
+    if min_ind == HUGE then return end
+    ed:change("edit", function()
+        for y = y1, y2 do
+            local line = buf:line(y)
+            if line:match("%S") then
+                local new
+                if all then
+                    local ind = tu.indent_of(line)
+                    local rest = line:sub(#ind + 1)
+                    if lc then
+                        rest = rest:sub(#lc + 1)
+                        if rest:sub(1, 1) == " " then rest = rest:sub(2) end
+                    else
+                        rest = rest:sub(#open):gsub("^ ", "")
+                        local cs = close:sub(2)
+                        if rest:sub(-#cs) == cs then rest = rest:sub(1, -#cs - 1):gsub(" $", "") end
+                    end
+                    new = ind .. rest
+                else
+                    local ind = line:sub(1, min_ind)
+                    if lc then new = ind .. lc .. " " .. line:sub(min_ind + 1)
+                    else new = ind .. open .. line:sub(min_ind + 1) .. close end
+                end
+                buf:set_line(y, new)
+            end
+        end
+        ed:clamp_cursor()
+    end)
+    ed:message(all and "Uncommented" or "Commented")
+end)
+bind("comment", "C-/", "A-3", "C-7")
+
+-- Reflow the paragraph around the cursor to the fill column.
+cmd("justify", "Justify paragraph", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    local width = ed.settings.fill_col
+    local y1, y2
+    local sy1, sy2 = ed:sel_lines()
+    if ed:selection() then y1, y2 = sy1, sy2
+    else
+        if not buf:line(d.cy):match("%S") then ed:message("Not in a paragraph"); return end
+        y1, y2 = d.cy, d.cy
+        while y1 > 1 and buf:line(y1 - 1):match("%S") do y1 = y1 - 1 end
+        while y2 < buf:count() and buf:line(y2 + 1):match("%S") do y2 = y2 + 1 end
+    end
+    local first = buf:line(y1)
+    local prefix = first:match("^[ \t]*[%-%*#>/;]*[%-%*#>/;]?[ \t]*") or ""
+    -- a list bullet: continuation lines hang under the text
+    local bullet = first:match("^([ \t]*[%-%*%+] )") or first:match("^([ \t]*%d+[%.%)] )")
+    local cont
+    if bullet then
+        prefix = bullet
+        cont = string.rep(" ", #bullet)
+    elseif y2 > y1 then
+        local second = buf:line(y1 + 1)
+        cont = second:match("^[ \t]*[%-%*#>/;]*[ \t]*") or ""
+        if cont:match("[^ \t]") and not prefix:match("[^ \t]") then cont = prefix end
+    else
+        cont = prefix:gsub("[^ \t]", " ")
+        if prefix:match("[#>/;%-]") then cont = prefix end
+    end
+    local words = {}
+    for y = y1, y2 do
+        local line = buf:line(y)
+        local body
+        if y == y1 then body = line:sub(#prefix + 1)
+        else
+            local p = line:match("^[ \t]*[%-%*#>/;]*[ \t]*") or ""
+            if bullet then p = line:match("^[ \t]*") end
+            body = line:sub(#p + 1)
+        end
+        for w in body:gmatch("%S+") do words[#words + 1] = w end
+    end
+    local out = {}
+    local cur = prefix
+    local has = false
+    for _, w in ipairs(words) do
+        if has and #cur + 1 + #w > width then
+            out[#out + 1] = cur
+            cur = cont .. w
+        elseif has then
+            cur = cur .. " " .. w
+        else
+            cur = cur .. w
+            has = true
+        end
+    end
+    out[#out + 1] = cur
+    local text = table.concat(out, "\n")
+    ed:change("edit", function()
+        buf:delete(y1, 1, y2, #buf:line(y2) + 1)
+        buf:insert(y1, 1, text)
+        d.cy = y1 + #out - 1
+        d.cx = #out[#out] + 1
+        ed:clear_mark()
+    end)
+    ed:message("Justified " .. (y2 - y1 + 1) .. " lines to " .. width .. " columns")
+end)
+bind("justify", "C-j", "A-j")
+
+local function map_lines(ed, name, fn)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, y2
+    if ed:selection() then y1, y2 = ed:sel_lines() else y1, y2 = 1, d.buf:count() end
+    local changed = 0
+    ed:change("edit", function()
+        for y = y1, y2 do
+            local old = d.buf:line(y)
+            local new = fn(old)
+            if new ~= old then d.buf:set_line(y, new); changed = changed + 1 end
+        end
+        ed:clamp_cursor()
+    end)
+    ed:message(name .. ": " .. changed .. (changed == 1 and " line" or " lines"))
+end
+
+cmd("trim", "Trim trailing whitespace", function(ed)
+    map_lines(ed, "Trimmed", function(l) return (l:gsub("[ \t]+$", "")) end)
+end)
+cmd("tabs_to_spaces", "Leading tabs to spaces", function(ed)
+    local tw = ed.settings.tab_width
+    map_lines(ed, "Converted", function(l)
+        local ind = tu.indent_of(l)
+        local w = tu.width(ind, tw)
+        return string.rep(" ", w) .. l:sub(#ind + 1)
+    end)
+end)
+cmd("spaces_to_tabs", "Leading spaces to tabs", function(ed)
+    local tw = ed.settings.tab_width
+    map_lines(ed, "Converted", function(l)
+        local ind = tu.indent_of(l)
+        local w = tu.width(ind, tw)
+        return string.rep("\t", w // tw) .. string.rep(" ", w % tw) .. l:sub(#ind + 1)
+    end)
+end)
+
+local function transform_sel(ed, name, fn)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, x1, y2, x2 = ed:selection()
+    if not y1 then
+        local s, e = tu.word_at(d.buf:line(d.cy), d.cx)
+        if not s then ed:message("Select some text first"); return end
+        y1, x1, y2, x2 = d.cy, s, d.cy, e + 1
+    end
+    local text = d.buf:text(y1, x1, y2, x2)
+    ed:change("edit", function()
+        d.buf:delete(y1, x1, y2, x2)
+        d.buf:insert(y1, x1, fn(text))
+    end)
+    ed:message(name)
+end
+cmd("upper", "Uppercase", function(ed) transform_sel(ed, "Uppercase", string.upper) end)
+cmd("lower", "Lowercase", function(ed) transform_sel(ed, "Lowercase", string.lower) end)
+bind("upper", "A-S-u")
+bind("lower", "A-S-l")
+
+cmd("sort", "Sort lines", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, y2 = ed:sel_lines()
+    if y1 == y2 then y1, y2 = 1, d.buf:count() end
+    local lines = {}
+    for y = y1, y2 do lines[#lines + 1] = d.buf:line(y) end
+    table.sort(lines)
+    ed:change("edit", function()
+        d.buf:delete(y1, 1, y2, #d.buf:line(y2) + 1)
+        d.buf:insert(y1, 1, table.concat(lines, "\n"))
+        ed:clamp_cursor()
+    end)
+    ed:message("Sorted " .. #lines .. " lines")
+end)
+
+cmd("join", "Join lines", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local y1, y2 = ed:sel_lines()
+    if y1 == y2 then y2 = y1 + 1 end
+    if y2 > d.buf:count() then return end
+    ed:change("edit", function()
+        for _ = y1, y2 - 1 do
+            local line = d.buf:line(y1)
+            local nxt = d.buf:line(y1 + 1)
+            local lead = #nxt:match("^[ \t]*")
+            local trail = #line:match("[ \t]*$")
+            d.buf:delete(y1, #line - trail + 1, y1 + 1, lead + 1)
+            local sep = (line:match("%S") and nxt:match("%S")) and " " or ""
+            d.buf:insert(y1, #line - trail + 1, sep)
+            d.cy, d.cx = y1, #line - trail + 1
+        end
+        ed:clear_mark()
+    end)
+end)
+bind("join", "A-S-j")
+
+cmd("insert_date", "Insert date and time", function(ed)
+    local t = ed.host.clock and ed.host.clock()
+    if not t or not t.synced then ed:error("The clock is not set (needs WiFi)"); return end
+    local text = t.text or string.format("%02d:%02d", t.hour, t.min)
+    ed:insert_text(text)
+end)
+
+-- ── Files ──
+
+function Editor:find_doc(path)
+    for _, d in ipairs(self.docs) do if d.path == path then return d end end
+end
+
+function Editor:restore_pos(d)
+    for _, r in ipairs(self.recent) do
+        if r.path == d.path then
+            d.cy, d.cx = r.y, r.x
+            local n = d.buf:count()
+            if d.cy > n then d.cy = n end
+            local len = #d.buf:line(d.cy)
+            if d.cx > len + 1 then d.cx = len + 1 end
+            return
+        end
+    end
+end
+
+-- Open path in a new document (or switch to it when it is open). A path
+-- that does not exist yet opens as a new file of that name.
+function Editor:open_path(path)
+    path = normalize(path)
+    local open = self:find_doc(path)
+    if open then self:switch_to(open); self:message("Switched to " .. self:doc_name(open)); return open end
+    local fs = fileio.fs
+    if fs.isDir and fs.isDir(path) then self:error("That is a directory: " .. path); return nil end
+    self.last_dir = fileio.dir_of(path)
+    if not fs.exists(path) then
+        local d = new_doc(Buffer.new({ "" }), path)
+        set_lang(d)
+        self:add_doc(d)
+        self:message("New file: " .. path)
+        return d
+    end
+    local size = fs.size(path) or 0
+    local free = self.host.mem_free and self.host.mem_free()
+    local big = size > Editor.EDIT_LIMIT or (free and size * 6 > free)
+    local progress = self.host.progress and function(done, total)
+        self.host.progress((big and "Indexing " or "Loading ") .. fileio.basename(path), done, total)
+    end
+    local d
+    if big then
+        local p, err = fileio.open_pager(path, progress)
+        if not p then self:error("Cannot open " .. path .. ": " .. tostring(err)); return nil end
+        d = new_doc(p, path)
+        d.readonly = true
+        d.crlf = p.crlf
+        set_lang(d)
+        self:add_doc(d)
+        self:message(string.format("Read-only (%d KB): %d lines", size // 1024, p:count()))
+    else
+        local r, err = fileio.load(path, progress)
+        if not r then self:error("Cannot open " .. path .. ": " .. tostring(err)); return nil end
+        d = new_doc(Buffer.new(r.lines), path)
+        d.crlf, d.trailing_nl = r.crlf, r.trailing_nl
+        set_lang(d)
+        self:add_doc(d)
+        self:message(string.format("%s: %d lines%s", fileio.basename(path), d.buf:count(),
+            d.crlf and " (CRLF)" or ""))
+    end
+    self:restore_pos(d)
+    self:remember(d)
+    self:scroll_to_cursor()
+    self:place_cursor_row(math.min(self:cursor_row() or 0, self.rows // 3))
+    return d
+end
+
+-- Write a document. With no path (or ask), prompts for one.
+function Editor:save_doc(d, ask)
+    d = d or self.doc
+    if d.readonly then self:error("Read-only: this file is too big to edit"); return false end
+    local path = d.path
+    if ask or not path then
+        local default = path or (self:base_dir() .. "/")
+        local answer = self.host.prompt("Save as:", default, {
+            history = self.hist.path, complete = "path", select = path ~= nil })
+        if not answer then self:message("Not saved"); return false end
+        local p = self:resolve(answer)
+        if not p or p:sub(-1) == "/" or fileio.basename(p) == "" then
+            self:error("No file name given"); return false
+        end
+        local fs = fileio.fs
+        if p ~= d.path and fs.exists(p) then
+            if fs.isDir and fs.isDir(p) then self:error("That is a directory: " .. p); return false end
+            local a = self.host.ask(fileio.basename(p) .. " exists. Replace it?",
+                { { "y", "Yes" }, { "n", "No" } })
+            if a ~= "y" then self:message("Not saved"); return false end
+        end
+        local dir = fileio.dir_of(p)
+        if dir ~= "" and fs.isDir and not fs.isDir(dir) then
+            local a = self.host.ask("No folder " .. dir .. ". Create it?",
+                { { "y", "Yes" }, { "n", "No" } })
+            if a ~= "y" then self:message("Not saved"); return false end
+            local sofar = ""
+            for part in dir:gmatch("[^/]+") do
+                sofar = sofar .. "/" .. part
+                if not fs.isDir(sofar) then fs.mkdir(sofar) end
+            end
+            if not fs.isDir(dir) then self:error("Cannot create " .. dir); return false end
+        end
+        push_hist(self.hist.path, p)
+        path = p
+    end
+    local ok, info = fileio.save(path, d.buf.lines, {
+        crlf = d.crlf, trailing_nl = d.trailing_nl, backup = self.settings.backup })
+    if not ok then self:error("Save failed: " .. tostring(info)); return false end
+    local renamed = d.path ~= path
+    d.path = path
+    self.last_dir = fileio.dir_of(path)
+    d.buf:mark_saved()
+    if renamed then set_lang(d) end
+    self:remember(d)
+    local n = d.buf:count()
+    self:message(string.format("Saved %s: %d line%s, %d bytes", fileio.basename(path), n,
+        n == 1 and "" or "s", info))
+    return true
+end
+
+-- Close a document, asking about unsaved changes. Returns true when closed.
+function Editor:close_doc(d)
+    d = d or self.doc
+    if d.buf:modified() then
+        local a = self.host.ask("Save changes to " .. self:doc_name(d) .. "?",
+            { { "y", "Yes" }, { "n", "No" }, { "c", "Cancel" } })
+        if a == "y" then
+            if self.doc ~= d then self:switch_to(d) end
+            if not self:save_doc(d) then return false end
+        elseif a ~= "n" then
+            return false
+        end
+    end
+    self:remember(d)
+    local i = self:doc_index(d)
+    table.remove(self.docs, i)
+    if #self.docs == 0 then
+        self.quit = true
+        self.doc = d   -- keep something to draw until the app exits
+        return true
+    end
+    if self.doc == d then self.doc = self.docs[math.min(i, #self.docs)] end
+    self:message("Closed " .. self:doc_name(d))
+    return true
+end
+
+-- Close every document (asking for each); true when all closed.
+function Editor:quit_all()
+    while #self.docs > 0 do
+        local d = self.docs[#self.docs]
+        if d.buf:modified() then self:switch_to(d) end
+        if not self:close_doc(d) then self.quit = false; return false end
+    end
+    self.quit = true
+    return true
+end
+
+cmd("save", "Save", function(ed) ed:save_doc(ed.doc, false) end, { ro = true })
+cmd("save_as", "Save as...", function(ed) ed:save_doc(ed.doc, true) end, { ro = true })
+cmd("open", "Open file...", function(ed)
+    local path = ed.host.browse(ed:base_dir())
+    if path then ed:open_path(path) end
+end, { ro = true })
+cmd("open_path", "Open by path...", function(ed)
+    local answer = ed.host.prompt("Open:", ed:base_dir() .. "/", {
+        history = ed.hist.path, complete = "path" })
+    if not answer then return end
+    local p = ed:resolve(answer)
+    if p then push_hist(ed.hist.path, p); ed:open_path(p) end
+end, { ro = true })
+cmd("new", "New file", function(ed) ed:new_file() end, { ro = true })
+cmd("close", "Close file", function(ed) ed:close_doc(ed.doc) end, { ro = true })
+cmd("quit", "Quit", function(ed) ed:quit_all() end, { ro = true })
+cmd("revert", "Reload from disk", function(ed)
+    local d = ed.doc
+    if not d.path or not fileio.fs.exists(d.path) then ed:error("Not saved on the card yet"); return end
+    if d.buf:modified() then
+        local a = ed.host.ask("Drop your changes and reload?", { { "y", "Yes" }, { "n", "No" } })
+        if a ~= "y" then return end
+    end
+    local cy, cx = d.cy, d.cx
+    local i = ed:doc_index(d)
+    table.remove(ed.docs, i)
+    ed.doc = ed.docs[1]
+    local nd = ed:open_path(d.path)
+    if nd then
+        nd.cy, nd.cx = cy, cx
+        -- keep its place in the list
+        table.remove(ed.docs, ed:doc_index(nd))
+        table.insert(ed.docs, i, nd)
+        ed:message("Reloaded " .. ed:doc_name(nd))
+    else
+        table.insert(ed.docs, i, d)
+        ed.doc = d
+    end
+end, { ro = true })
+cmd("insert_file", "Insert file...", function(ed)
+    if not ed:can_edit() then return end
+    local path = ed.host.browse(ed:base_dir())
+    if not path then return end
+    local r, err = fileio.load(path)
+    if not r then ed:error("Cannot read " .. path .. ": " .. tostring(err)); return end
+    local text = table.concat(r.lines, "\n")
+    if r.trailing_nl then text = text .. "\n" end
+    ed:insert_text(text)
+    ed:message("Inserted " .. fileio.basename(path))
+end)
+
+bind("save", "C-s")
+bind("save_as", "C-S-s", "A-s")
+bind("open", "C-o")
+bind("new", "C-n")
+bind("close", "C-q")
+bind("quit", "A-q", "A-x")
+
+cmd("switch", "Switch file (open and recent)", function(ed)
+    local items = {}
+    for i, d in ipairs(ed.docs) do
+        local mark = d.buf:modified() and " [+]" or ""
+        items[#items + 1] = { label = ed:doc_name(d) .. mark, right = d.path or "",
+                              doc = d, current = d == ed.doc }
+    end
+    for _, r in ipairs(ed.recent) do
+        if not ed:find_doc(r.path) then
+            items[#items + 1] = { label = fileio.basename(r.path), right = r.path, path = r.path,
+                                  dim = true }
+        end
+    end
+    local sel
+    for i, it in ipairs(items) do if it.current then sel = i end end
+    if #ed.docs > 1 then
+        -- start on the previous file, so Enter flips between two
+        sel = (sel or 1) % #ed.docs + 1
+        for i, d in ipairs(ed.docs) do if d == ed.doc then sel = i == 1 and 2 or i - 1 end end
+    end
+    local i = ed.host.pick("Files", items, { selected = sel })
+    if not i then return end
+    local it = items[i]
+    if it.doc then ed:switch_to(it.doc) else ed:open_path(it.path) end
+end, { ro = true })
+bind("switch", "C-e", "f5")
+
+local function cycle(ed, dir)
+    local n = #ed.docs
+    if n < 2 then ed:message("Only one file open"); return end
+    local i = ed:doc_index(ed.doc)
+    ed:switch_to(ed.docs[(i - 1 + dir) % n + 1])
+    ed:message(ed:doc_name() .. " (" .. ed:doc_index(ed.doc) .. "/" .. n .. ")")
+end
+cmd("next_file", "Next open file", function(ed) cycle(ed, 1) end, { ro = true })
+cmd("prev_file", "Previous open file", function(ed) cycle(ed, -1) end, { ro = true })
+bind("next_file", "A-.", "C-pgdn")
+bind("prev_file", "A-,", "C-pgup")
+
+-- ── Settings ──
+
+local function toggle(id, name, key, after)
+    cmd(id, name, function(ed)
+        ed.settings[key] = not ed.settings[key]
+        ed.state_dirty = true
+        if after then after(ed) end
+        ed:message(name .. (ed.settings[key] and ": on" or ": off"))
+    end, { ro = true, setting = key })
+    CMDS[id].setting = key
+end
+toggle("toggle_wrap", "Word wrap", "wrap", function(ed)
+    ed.doc.left = 0
+    ed.doc.top_seg = 1
+end)
+toggle("toggle_numbers", "Line numbers", "line_numbers")
+toggle("toggle_spaces", "Indent with spaces", "expand_tabs")
+toggle("toggle_autoindent", "Auto-indent", "auto_indent")
+toggle("toggle_syntax", "Syntax colours", "syntax")
+toggle("toggle_whitespace", "Show whitespace", "whitespace")
+toggle("toggle_hl_line", "Highlight current line", "hl_line")
+toggle("toggle_backup", "Keep backup (file~) on save", "backup")
+bind("toggle_wrap", "f2")
+bind("toggle_numbers", "f3")
+bind("toggle_whitespace", "A-S-w")
+
+cmd("font", "Next font", function(ed)
+    ed.settings.font = (ed.settings.font + 1) % 2
+    ed.state_dirty = true
+    ed:message(ed.settings.font == 0 and "Font: regular" or "Font: bold")
+end, { ro = true })
+bind("font", "f4")
+
+cmd("tab_width", "Tab width (2, 4, 8)", function(ed)
+    local tw = ed.settings.tab_width
+    ed.settings.tab_width = tw == 2 and 4 or tw == 4 and 8 or 2
+    ed.state_dirty = true
+    ed:message("Tab width: " .. ed.settings.tab_width)
+end, { ro = true })
+
+cmd("fill_col", "Set justify width...", function(ed)
+    local t = ed.host.prompt("Justify width (columns):", tostring(ed.settings.fill_col), {})
+    local n = tonumber(t or "")
+    if n and n >= 10 and n <= 200 then
+        ed.settings.fill_col = math.floor(n)
+        ed.state_dirty = true
+        ed:message("Justify width: " .. ed.settings.fill_col)
+    elseif t then
+        ed:error("Width must be 10-200")
+    end
+end, { ro = true })
+
+cmd("line_endings", "Line endings LF / CRLF", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    d.crlf = not d.crlf
+    -- a real change: it is saved as one
+    d.buf:mark_unsaved()
+    ed:message(d.crlf and "Line endings: CRLF (Windows)" or "Line endings: LF (Unix)")
+end)
+
+cmd("language", "Syntax language...", function(ed)
+    local keys = {}
+    for k in pairs(syntax.langs) do keys[#keys + 1] = k end
+    table.sort(keys, function(a, b) return syntax.langs[a].name < syntax.langs[b].name end)
+    local items, sel = {}, nil
+    for i, k in ipairs(keys) do
+        items[i] = { label = syntax.langs[k].name, key = k }
+        if k == ed.doc.lang_key then sel = i end
+    end
+    local i = ed.host.pick("Syntax", items, { selected = sel })
+    if not i then return end
+    local d = ed.doc
+    d.lang_key = items[i].key
+    d.lang = syntax.get(d.lang_key)
+    d.syn, d.syn_valid = { "" }, 1
+end, { ro = true })
+
+-- ── Info ──
+
+cmd("info", "File info / word count", function(ed)
+    local d = ed.doc
+    local buf = d.buf
+    local n = buf:count()
+    local words, bytes = 0, 0
+    local y1, x1, y2, x2 = ed:selection()
+    local what = "File"
+    if y1 and not d.readonly then
+        local t = buf:text(y1, x1, y2, x2)
+        for _ in t:gmatch("%S+") do words = words + 1 end
+        bytes = #t
+        n = y2 - y1 + 1
+        what = "Selection"
+    elseif not d.readonly then
+        for y = 1, n do
+            local l = buf:line(y)
+            bytes = bytes + #l + 1
+            for _ in l:gmatch("%S+") do words = words + 1 end
+        end
+    else
+        bytes = buf.size or 0
+    end
+    ed:message(string.format("%s: %d lines, %d words, %d bytes, %s %s, line %d/%d",
+        what, n, words, bytes, d.lang.name, d.crlf and "CRLF" or "LF", d.cy, buf:count()))
+end, { ro = true })
+bind("info", "A-d", "C-S-c")
+
+cmd("help", "Help: all commands and keys", function(ed) ed:palette("Help: commands & keys") end, { ro = true })
+cmd("palette", "Command menu", function(ed) ed:palette("Commands") end, { ro = true, hidden = true })
+bind("help", "f1")
+bind("palette", "C-p", "A-m")
+
+cmd("escape", "Cancel selection / close", function(ed)
+    local d = ed.doc
+    if d.my then ed:clear_mark(); ed.search.active = false; return end
+    if ed.search.active then ed.search.active = false; return end
+    ed:close_doc(d)
+end, { ro = true, hidden = true })
+bind("escape", "esc")
+
+function Editor:palette(title)
+    local items = {}
+    for _, id in ipairs(ORDER) do
+        local c = CMDS[id]
+        if not c.hidden then
+            local label = c.name
+            if c.setting then label = label .. (self.settings[c.setting] and "  [on]" or "  [off]") end
+            if id == "tab_width" then label = "Tab width: " .. self.settings.tab_width end
+            if id == "fill_col" then label = "Justify width: " .. self.settings.fill_col .. "..." end
+            if id == "line_endings" then label = "Line endings: " .. (self.doc.crlf and "CRLF" or "LF") end
+            if id == "language" then label = "Syntax: " .. self.doc.lang.name .. "..." end
+            if id == "font" then label = "Font: " .. (self.settings.font == 0 and "regular" or "bold") end
+            items[#items + 1] = { label = label, right = Editor.cmd_keys(id), id = id }
+        end
+    end
+    local i = self.host.pick(title, items, { filter = true })
+    if not i then return end
+    self:run(items[i].id)
+end
+
+-- ── Dispatch ─────────────────────────────────────────────────────────────────
+
+function Editor:run(id)
+    local c = CMDS[id]
+    if not c then return end
+    local d = self.doc
+    if c.nav then
+        -- moving: a transient selection goes, a sticky mark extends
+        local had = d.my and not d.sticky
+        if had and id ~= "left" and id ~= "right" then self:clear_mark() end
+        c.fn(self)
+        if had and (id == "left" or id == "right") then self:clear_mark() end
+    else
+        c.fn(self)
+    end
+    if c.vert then self.keep_want = true end
+end
+
+-- Handle one key. ch is the typed character for "char".
+function Editor:key(name, ch)
+    self.keep_want = false
+    local d = self.doc
+    local id
+    if name == "char" then
+        if self.doc.readonly then
+            self:error("Read-only: this file is too big to edit")
+        else
+            self:type_char(ch)
+        end
+        id = "type"
+    else
+        id = KEYMAP[name]
+        if id then self:run(id) end
+    end
+    if self.quit then return end
+    d = self.doc
+    if not self.keep_want then d.want = nil end
+    if id ~= "type" and id ~= "backspace" and id ~= "delete" then d.buf:seal() end
+    self.last_cmd = id
+    self:scroll_to_cursor()
+end
+
+-- Type a whole string (tests, pastes from the host).
+function Editor:type(text)
+    for ch in text:gmatch(".") do
+        if ch == "\n" then self:key("enter") else self:key("char", ch) end
+    end
+end
+
+-- ── Syntax state cache ───────────────────────────────────────────────────────
+
+-- Highlight state at the start of line y of the current document.
+function Editor:syn_state(y)
+    local d = self.doc
+    if d.readonly then return "" end
+    local buf = d.buf
+    if buf.dirty_from <= #d.syn then
+        if buf.dirty_from < d.syn_valid + 1 then d.syn_valid = math.max(1, buf.dirty_from) end
+        buf.dirty_from = HUGE
+    elseif buf.dirty_from ~= HUGE then
+        buf.dirty_from = HUGE
+    end
+    local syn = d.syn
+    local v = d.syn_valid
+    if y <= v then return syn[y] end
+    local lang, key = d.lang, d.lang_key
+    local st = syn[v]
+    for yy = v, y - 1 do
+        st = syntax.next_state(key, lang, buf:line(yy), st)
+        syn[yy + 1] = st
+    end
+    d.syn_valid = y
+    return st
+end
+
+return Editor
