@@ -181,7 +181,17 @@ local function draw_status()
     parts[#parts + 1] = spaces and (iw .. "sp") or "tab"
     if d.crlf then parts[#parts + 1] = "CRLF" end
     if ed.recording then parts[#parts + 1] = "REC" end
-    if d.my and d.sticky then parts[#parts + 1] = "MARK" end
+    local y1, x1, y2, x2 = ed:selection()
+    if y1 then
+        if y1 == y2 then
+            local n = utf8.len(d.buf:line(y1):sub(x1, x2 - 1)) or (x2 - x1)
+            parts[#parts + 1] = "SEL " .. n .. " ch"
+        else
+            parts[#parts + 1] = "SEL " .. (y2 - y1 + (x2 > 1 and 1 or 0)) .. " ln"
+        end
+    elseif d.my and d.sticky then
+        parts[#parts + 1] = "MARK"
+    end
     if ed.overwrite then parts[#parts + 1] = "OVR" end
     if d.readonly or d.view_only then parts[#parts + 1] = "RO" end
     local left = table.concat(parts, " ")
