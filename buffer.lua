@@ -37,7 +37,35 @@ function Buffer.new(lines)
     self.readonly = false
     self.depth = 0
     self.marks = {}         -- bookmarked lines; they move with the text
+    self.watch = {}         -- tables whose .my/.mx (a selection's mark) move too
     return self
+end
+
+-- Keep the watched marks on the same text: insert at (y, x) ending at
+-- (ey, ex), or delete [(y1, x1), (y2, x2)).
+local function watch_insert(self, y, x, ey, ex)
+    for _, w in ipairs(self.watch) do
+        local my, mx = w.my, w.mx
+        if my and (my > y or (my == y and mx > x)) then
+            if my == y then w.my, w.mx = ey, mx - x + ex
+            else w.my = my + (ey - y) end
+        end
+    end
+end
+
+local function watch_delete(self, y1, x1, y2, x2)
+    for _, w in ipairs(self.watch) do
+        local my, mx = w.my, w.mx
+        if my and (my > y1 or (my == y1 and mx > x1)) then
+            if my < y2 or (my == y2 and mx <= x2) then
+                w.my, w.mx = y1, x1
+            elseif my == y2 then
+                w.my, w.mx = y1, x1 + (mx - x2)
+            else
+                w.my = my - (y2 - y1)
+            end
+        end
+    end
 end
 
 -- Bookmarks follow line inserts and deletes: n lines inserted after line
@@ -89,6 +117,7 @@ local function raw_insert(self, y, x, text)
     if not text:find("\n", 1, true) then
         lines[y] = before .. text .. after
         touched(self, y)
+        watch_insert(self, y, x, y, x + #text)
         return y, x + #text
     end
     local parts = split_lines(text)
@@ -101,6 +130,7 @@ local function raw_insert(self, y, x, text)
     lines[y + n - 1] = last .. after
     touched(self, y)
     shift_marks(self, y, n - 1)
+    watch_insert(self, y, x, y + n - 1, #last + 1)
     return y + n - 1, #last + 1
 end
 
@@ -127,6 +157,7 @@ local function raw_delete(self, y1, x1, y2, x2)
         for k = count - gone + 1, count do lines[k] = nil end
         shift_marks(self, y1, -gone)
     end
+    watch_delete(self, y1, x1, y2, x2)
     touched(self, y1)
     return text
 end

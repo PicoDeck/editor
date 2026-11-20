@@ -37,7 +37,8 @@ local EDIT_KEYS = { {"char","a"}, {"char","b"}, {"char"," "}, {"char","{"}, {"ch
   {"C-z"}, {"C-y"}, {"insert"}, {"A-S-u"}, {"C-bksp"}, {"C-del"}, {"C-left"}, {"C-right"},
   {"C-c"}, {"C-tab"}, {"C-home"}, {"C-end"}, {"esc"}, {"C-a"}, {"pgdn"}, {"pgup"}, {"C-j"}, {"A-insert"},
   {"A-k"}, {"A-t"}, {"A-left"}, {"A-right"}, {"f8"}, {"f9"}, {"char","("}, {"char",")"},
-  {"char","\""}, {"char","'"}, {"A-v"}, {"C-S-f"} }
+  {"char","\""}, {"char","'"}, {"A-v"}, {"C-S-f"}, {"char","\195\169"}, {"char","\195\169"},
+  {"C-l"}, {"C-f"}, {"C-g"}, {"A-]"} }
 
 local VIEW_KEYS = { {"char","a"}, {"char","("}, {"char",")"}, {"char"," "}, {"char","\t"}, {"char","\""},
   {"enter"}, {"bksp"}, {"del"}, {"C-k"}, {"C-u"}, {"left"}, {"right"}, {"up"}, {"down"}, {"home"}, {"end"},
@@ -78,6 +79,9 @@ local function fuzz_edits(seed)
             if d.cy < 1 or d.cy > n or d.cx < 1 or d.cx > #d.buf:line(d.cy) + 1 then bad = "cursor" end
             if d.my and (d.my < 1 or d.my > n or d.mx < 1 or d.mx > #d.buf:line(d.my) + 1) then bad = "mark" end
             if d.buf.group then bad = "undo group left open" end
+            for _, l in ipairs(d.buf.lines) do
+                if not utf8.len(l) then bad = "invalid UTF-8 in a line"; break end
+            end
             if bad then return ("%s out of range (seed %d run %d): %s"):format(bad, seed, run, table.concat(log, " ")) end
         end
         if not ed.quit then

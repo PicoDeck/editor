@@ -70,7 +70,7 @@ function Editor:error(text) self:message(text, true) end
 -- ── Documents ────────────────────────────────────────────────────────────────
 
 local function new_doc(buf, path)
-    return {
+    local d = {
         buf = buf, path = path,
         cy = 1, cx = 1, want = nil,
         my = nil, mx = nil, sticky = false,
@@ -80,6 +80,8 @@ local function new_doc(buf, path)
         syn = { "" }, syn_valid = 1,
         readonly = false,
     }
+    if buf.watch then buf.watch[#buf.watch + 1] = d end
+    return d
 end
 
 local function set_lang(doc)
@@ -314,18 +316,36 @@ function Editor:cursor_row()
     return r - 1
 end
 
+-- The start of the character holding byte x (x itself when it starts one).
+local function char_start(line, x)
+    local b = line:byte(x)
+    if not b or b < 0x80 or b >= 0xC0 then return x end
+    local s = x
+    while s > 1 and s > x - 3 do
+        s = s - 1
+        local c = line:byte(s)
+        if c < 0x80 or c >= 0xC0 then break end
+    end
+    if s + tu.seq_len(line, s) > x then return s end
+    return x
+end
+
 function Editor:clamp_cursor()
     local d = self.doc
     local n = d.buf:count()
     if d.cy < 1 then d.cy = 1 end
     if d.cy > n then d.cy = n end
-    local len = #d.buf:line(d.cy)
+    local line = d.buf:line(d.cy)
     if d.cx < 1 then d.cx = 1 end
-    if d.cx > len + 1 then d.cx = len + 1 end
+    if d.cx > #line + 1 then d.cx = #line + 1 end
+    d.cx = char_start(line, d.cx)
     if d.my then
+        if d.my < 1 then d.my = 1 end
         if d.my > n then d.my = n end
-        local ml = #d.buf:line(d.my)
-        if d.mx > ml + 1 then d.mx = ml + 1 end
+        local ml = d.buf:line(d.my)
+        if d.mx < 1 then d.mx = 1 end
+        if d.mx > #ml + 1 then d.mx = #ml + 1 end
+        d.mx = char_start(ml, d.mx)
     end
 end
 
@@ -1010,8 +1030,9 @@ cmd("insert_code", "Insert character by code...", function(ed)
     local t = ed.host.prompt("Character code (hex, e.g. e9 or U+00B0):", "", {})
     if not t or t == "" then return end
     local hex = t:match("^%s*[Uu]%+(%x+)%s*$") or t:match("^%s*0[xX](%x+)%s*$") or t:match("^%s*(%x+)%s*$")
+    if hex and #hex > 6 then hex = nil end      -- tonumber would wrap on 32 bits
     local cp = hex and tonumber(hex, 16)
-    if not cp or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+    if not cp or cp < 1 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
         ed:error("Not a character code: " .. t)
         return
     end
@@ -1077,7 +1098,9 @@ cmd("cut", "Cut (line when nothing selected)", function(ed)
             d.cx = 1
         end
     end)
-    ed:set_clip(text, true, append, at_end)
+    -- cutting upward from the end puts each line before the ones cut
+    ed:set_clip(text, true, append, at_end and ed.cut_was_end)
+    ed.cut_was_end = at_end
     ed.cut_version, ed.cut_y = buf.version, d.cy
     local n = count_lines(ed.clip.text) - 1
     ed:message(n == 1 and "Cut 1 line" or ("Cut " .. n .. " lines"))
@@ -1169,6 +1192,7 @@ bind("move_down", "A-down", "A-S-down")
 
 cmd("undo", "Undo", function(ed)
     local d = ed.doc
+    if d.view_only then ed:can_edit(); return end
     if not d.buf:can_undo() then ed:message("Nothing to undo"); return end
     local y, x = d.buf:undo()
     if not y then ed:message("Nothing to undo"); return end
@@ -1180,6 +1204,7 @@ bind("undo", "C-z", "A-u")
 
 cmd("redo", "Redo", function(ed)
     local d = ed.doc
+    if d.view_only then ed:can_edit(); return end
     if not d.buf:can_redo() then ed:message("Nothing to redo"); return end
     local y, x = d.buf:redo()
     if not y then ed:message("Nothing to redo"); return end
@@ -1695,37 +1720,46 @@ bind("comment", "C-/", "A-3", "C-7")
 -- under its text. Anything else at a line start is text, kept as is.
 local MARKERS = { "%-%-+", "#+", "//+", ">+", ";+", "%*" }
 
-local function marker_of(line)
+-- The comment marker a line starts with (indent included) and the spaces
+-- after it, or nil. "*" is one only in a /* */ language (a " * " comment
+-- line); elsewhere it is a bullet. "--[[" and "#!" are not markers.
+local function marker_of(line, c_like)
     local ind = line:match("^[ \t]*")
     local rest = line:sub(#ind + 1)
     for _, m in ipairs(MARKERS) do
         local mk = rest:match("^(" .. m .. ")")
         if mk then
-            local sp = rest:sub(#mk + 1):match("^[ \t]*")
-            -- "*" only as a C comment's continuation (" * text"), never a bullet
-            if m ~= "%*" or ind ~= "" then return ind .. mk, sp end
+            local after = rest:sub(#mk + 1)
+            if m == "%*" and not c_like then return nil end
+            if m == "%-%-+" and after:match("^%[=*%[") then return nil end
+            if m == "#+" and after:sub(1, 1) == "!" then return nil end
+            return ind .. mk, after:match("^[ \t]*")
         end
     end
     return nil
 end
 
-local function justify_lines(lines, width)
+local function bullet_of(line, c_like)
+    return line:match("^[ \t]*[%-%+] ") or line:match("^[ \t]*%d+[%.%)] ") or
+           (not c_like and line:match("^[ \t]*%* ")) or nil
+end
+
+local function justify_lines(lines, width, c_like)
     local first = lines[1]
     local ind = first:match("^[ \t]*")
     local prefix, cont, strip
-    local mk, sp = marker_of(first)
+    local mk, sp = marker_of(first, c_like)
     if mk then
         -- the marker counts only if every line has it
         for i = 2, #lines do
-            local m2 = marker_of(lines[i])
-            if m2 ~= mk then mk = nil; break end
+            if marker_of(lines[i], c_like) ~= mk then mk = nil; break end
         end
     end
-    local bullet = first:match("^[ \t]*[%-%*%+] ") or first:match("^[ \t]*%d+[%.%)] ")
+    local bullet = not mk and bullet_of(first, c_like)
     if mk then
-        prefix = mk .. (sp ~= "" and sp or " ")
+        prefix = mk .. sp
         cont = prefix
-        strip = function(l) local m, s2 = marker_of(l); return l:sub(#m + #s2 + 1) end
+        strip = function(l) local m, s2 = marker_of(l, c_like); return l:sub(#m + #s2 + 1) end
     elseif bullet then
         prefix = bullet
         cont = string.rep(" ", #bullet)
@@ -1755,6 +1789,7 @@ local function justify_lines(lines, width)
     out[#out + 1] = cur
     return out
 end
+Editor.bullet_of = bullet_of
 Editor.justify_lines = justify_lines
 
 cmd("justify", "Justify paragraph", function(ed)
@@ -1767,22 +1802,32 @@ cmd("justify", "Justify paragraph", function(ed)
         y1, y2 = ed:sel_lines()
     else
         if not buf:line(d.cy):match("%S") then ed:message("Not in a paragraph"); return end
+        local cl = d.lang.block and d.lang.block[1] == "/*"
         y1, y2 = d.cy, d.cy
-        while y1 > 1 and buf:line(y1 - 1):match("%S") do y1 = y1 - 1 end
-        while y2 < buf:count() and buf:line(y2 + 1):match("%S") do y2 = y2 + 1 end
+        while y1 > 1 and buf:line(y1 - 1):match("%S") and not bullet_of(buf:line(y1), cl) do y1 = y1 - 1 end
+        while y2 < buf:count() and buf:line(y2 + 1):match("%S") and not bullet_of(buf:line(y2 + 1), cl) do
+            y2 = y2 + 1
+        end
     end
-    -- each paragraph on its own; blank lines between them stay
+    -- each paragraph on its own (a list item starts one); blank lines stay
+    local c_like = d.lang.block and d.lang.block[1] == "/*"
     local out = {}
     local para = {}
     local function flush()
         if #para > 0 then
-            for _, l in ipairs(justify_lines(para, width)) do out[#out + 1] = l end
+            for _, l in ipairs(justify_lines(para, width, c_like)) do out[#out + 1] = l end
             para = {}
         end
     end
     for y = y1, y2 do
         local l = buf:line(y)
-        if l:match("%S") then para[#para + 1] = l else flush(); out[#out + 1] = l end
+        if not l:match("%S") then
+            flush()
+            out[#out + 1] = l
+        else
+            if #para > 0 and bullet_of(l, c_like) then flush() end
+            para[#para + 1] = l
+        end
     end
     flush()
     local text = table.concat(out, "\n")
@@ -2058,7 +2103,8 @@ function Editor:grep(needle, dir, progress)
                     walk(full, depth + 1)
                 else
                     local ext = e.name:match("%.([%w]+)$")
-                    if not (ext and BINARY_EXT[ext:lower()]) and not e.name:match("~new$") then
+                    if not (ext and BINARY_EXT[ext:lower()]) and not e.name:match("~new$") and
+                       not e.name:match("~$") and not e.name:match("^recover%-%x+%.txt$") then
                         files[#files + 1] = full
                     end
                 end
@@ -2067,14 +2113,26 @@ function Editor:grep(needle, dir, progress)
     end
     walk(dir, 0)
     for i, path in ipairs(files) do
-        if progress then progress(i, #files) end
+        if progress and progress(i, #files) then return results, scanned, false, "cancelled" end
         local size = fs.size(path) or 0
         if size <= GREP_FILE_LIMIT then
             local r = fileio.load(path)
-            if r and not (r.lines[1] or ""):find("%z") then
+            -- a NUL in its first 2 KB: a binary file
+            local binary = false
+            if r then
+                local seen = 0
+                for k = 1, #r.lines do
+                    local l = r.lines[k]
+                    if l:find("%z") then binary = true; break end
+                    seen = seen + #l
+                    if seen > 2048 then break end
+                end
+            end
+            if r and not binary then
                 scanned = scanned + 1
                 for y, line in ipairs(r.lines) do
-                    local ms, me = self:find_in(line, needle, 1)
+                    local ms, me, err = self:find_in(line, needle, 1)
+                    if err then return results, scanned, false, "bad pattern" end
                     if ms then
                         results[#results + 1] = { path = path, y = y, s = ms, e = me, text = line }
                         if #results >= 300 then return results, scanned, true end
@@ -2132,10 +2190,12 @@ cmd("grep", "Find in files...", function(ed)
     ed.search.text = needle
     ed.state_dirty = true
     local progress = ed.host.progress and function(i, n)
-        ed.host.progress("Searching " .. n .. " files", i, n)
+        return ed.host.progress("Searching " .. n .. " files (Esc stops)", i, n)
     end
-    local list, scanned, more = ed:grep(needle, dir, progress)
+    local list, scanned, more, why = ed:grep(needle, dir, progress)
+    if why == "bad pattern" then ed:error("Bad pattern: " .. needle); return end
     ed.grep_results = { list = list, needle = needle, more = more }
+    if why == "cancelled" and #list == 0 then ed:message("Search cancelled"); return end
     if #list == 0 then ed:message("No match in " .. scanned .. " files under " .. dir); return end
     ed:show_grep()
 end, { ro = true })
@@ -2159,6 +2219,15 @@ local function go(ed, pos)
 end
 
 local function live(ed, pos) return ed:doc_index(pos.doc) ~= nil end
+
+-- Drop a closed document from the back and forward lists (and its memory).
+function Editor:forget_jumps(d)
+    for _, list in ipairs({ self.back or {}, self.fwd or {} }) do
+        for i = #list, 1, -1 do
+            if list[i].doc == d then table.remove(list, i) end
+        end
+    end
+end
 
 function Editor:push_jump(pos)
     self.back = self.back or {}
@@ -2207,6 +2276,9 @@ function Editor:check(d)
     if d.readonly or not d.buf.lines then return nil end
     if d.lang_key == "lua" then
         local text = d.buf:concat("\n")
+        -- as lua does for a file: a BOM and a #! first line are not code
+        text = text:gsub("^\239\187\191", "")
+        if text:sub(1, 1) == "#" then text = "--" .. text end
         local f, err = load(text, "=" .. self:doc_name(d), "t")
         if f then return true end
         err = tostring(err)
@@ -2394,6 +2466,7 @@ function Editor:close_doc(d)
     end
     self:remember(d)
     self:drop_recovery(d)
+    if self.forget_jumps then self:forget_jumps(d) end
     local i = self:doc_index(d)
     table.remove(self.docs, i)
     if #self.docs == 0 then
@@ -2581,6 +2654,7 @@ cmd("revert", "Reload from disk", function(ed)
     end
     local cy, cx = d.cy, d.cx
     ed:drop_recovery(d)       -- the changes are dropped: so is their copy
+    ed:forget_jumps(d)
     local i = ed:doc_index(d)
     table.remove(ed.docs, i)
     ed.doc = ed.docs[1]
@@ -2941,12 +3015,20 @@ function Editor.load_keys(text)
         if l ~= "" then
             local key, id = l:match("^bind%s+(%S+)%s+(%S+)$")
             local un = l:match("^unbind%s+(%S+)$")
+            local function drop(k)
+                local was = KEYMAP[k]
+                if was and CMDS[was] then
+                    local keys = CMDS[was].keys
+                    for i = #keys, 1, -1 do if keys[i] == k then table.remove(keys, i) end end
+                end
+                KEYMAP[k] = nil
+            end
             if key and CMDS[id] then
+                drop(key)
                 KEYMAP[key] = id
-                local keys = CMDS[id].keys
-                table.insert(keys, 1, key)
+                table.insert(CMDS[id].keys, 1, key)
             elseif un then
-                KEYMAP[un] = nil
+                drop(un)
             else
                 bad[#bad + 1] = line
             end

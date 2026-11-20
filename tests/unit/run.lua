@@ -1013,6 +1013,79 @@ test("review: opening a file with a recovery copy offers it", function()
     eq(#ed3:recoveries(), 0)
 end)
 
+-- ── Regressions from the second review ──
+
+test("review2: cutting down to the last line keeps the order", function()
+    local ed = make("L1\nL2\nL3\nL4\nL5\n")
+    ed.doc.cy = 3
+    ed:key("C-k"); ed:key("C-k"); ed:key("C-k")
+    eq(ed.clip.text, "L3\nL4\nL5\n")
+end)
+
+test("review2: back lands on a character start; the mark moves with edits", function()
+    local ed = make("ab\nz\n")
+    ed.doc.cx = 2
+    ed:key("C-end"); ed:key("up"); ed:key("home"); ed:key("del")
+    ed:type("\195\169")      -- not via type: insert the two bytes as one char
+    ed:key("A-left")
+    ed:type("X")
+    ok(utf8.len(ed.doc.buf:line(1)), "valid UTF-8: " .. ed.doc.buf:line(1))
+    local ed2 = make("(\195\169\"\n")
+    ed2.doc.cx = 2
+    ed2:key("C-space")
+    ed2:key("bksp")
+    ed2:key("end")
+    ed2:type('"')
+    ok(utf8.len(ed2.doc.buf:line(1)), "valid UTF-8 after a selection delete")
+end)
+
+test("review2: keys.txt keeps the help list right", function()
+    Editor.load_keys("bind C-t quit\nunbind C-s\n")
+    local function has(id, k)
+        for _, x in ipairs(Editor.CMDS[id].keys) do if x == k then return true end end
+    end
+    ok(not has("check", "C-t")); ok(has("quit", "C-t")); ok(not has("save", "C-s"))
+    Editor.load_keys("bind C-t check\nbind C-s save\n")
+    ok(has("check", "C-t")); ok(not has("quit", "C-t")); ok(has("save", "C-s"))
+end)
+
+test("review2: view only blocks undo", function()
+    local ed = make("x\n")
+    ed:type("XYZ")
+    ed:run("view_only")
+    ed:key("C-z")
+    eq(ed.doc.buf:line(1), "XYZx")
+end)
+
+test("review2: a #! script passes the Lua check", function()
+    local ed = make("#!/usr/bin/env lua\nprint(1)\n")
+    ed.doc.lang, ed.doc.lang_key = syntax.get("lua"), "lua"
+    eq((ed:check()), true)
+end)
+
+test("review2: justify leaves bullets, long comments and shebangs alone", function()
+    local function j(text, width, lang)
+        local ed = make(text)
+        if lang then ed.doc.lang, ed.doc.lang_key = syntax.get(lang), lang end
+        ed.settings.fill_col = width
+        ed:key("C-a"); ed:key("C-j")
+        return buf_lines(ed)
+    end
+    lines(j("  * one two three four\n", 12), { "  * one two", "    three", "    four" })
+    lines(j("  * a\n  * b\n", 40), { "  * a", "  * b" })
+    lines(j("--[[ text\nmore ]]\n", 40, "lua"), { "--[[ text more ]]" })
+    lines(j(" * c one\n * c two\n", 40, "c"), { " * c one c two" })
+end)
+
+test("review2: insert by code refuses what it cannot encode", function()
+    for _, code in ipairs({ "FFFFFFFF", "100000041", "0" }) do
+        local ed = make("x\n", { prompt = { code } })
+        ed:key("A-v")
+        eq(ed.doc.buf:line(1), "x")
+        ok(ed.msg_err)
+    end
+end)
+
 test("goto percent", function()
     local ed = make(string.rep("l\n", 100), { prompt = { "50%" } })
     ed:key("C-l")

@@ -315,10 +315,15 @@ end
 -- A held arrow, Backspace or Del repeats here, faster than the keyboard's
 -- own 10 a second: after REPEAT_DELAY, every REPEAT_RATE ms while the key
 -- is down. The keyboard's repeats of that key (fresh presses with no
--- release between) are dropped.
-local REPEAT_DELAY, REPEAT_RATE = 350, 45
+-- release between) are dropped, but they also show it is still held: the
+-- driver cannot always see a release (one under Shift comes as another
+-- key's code, or as nothing), so the repeat also stops when Shift or Alt
+-- changes, when any other key arrives, and when the keyboard's repeats
+-- stop coming for REPEAT_ALIVE ms.
+local REPEAT_DELAY, REPEAT_RATE, REPEAT_ALIVE = 350, 45, 1200
 local REPEATS = { up = true, down = true, left = true, right = true, bksp = true, del = true }
-local held = nil   -- { key = keycode, name = key name, next = ms }
+local MOD_MASK = BTN_SHIFT | BTN_ALT
+local held = nil   -- { key, name, next = ms, seen = ms, mods }
 
 local function read_keys()
     input.update()
@@ -330,22 +335,26 @@ local function read_keys()
             if held and ev.key == held.key then held = nil end
         else
             local name, ch, base = translate(ev)
-            if name and ev.type == "down" and REPEATS[base] then
-                if held and held.key == ev.key then
-                    name = nil
-                else
-                    held = { key = ev.key, name = name, next = now() + REPEAT_DELAY }
-                end
+            if held and held.key == ev.key and ev.type == "down" then
+                held.seen = now()     -- the keyboard's own repeat
+                name = nil
+            elseif ev.type == "down" and REPEATS[base] and name then
+                held = { key = ev.key, name = name, next = now() + REPEAT_DELAY, seen = now(),
+                         mods = input.getButtons() & MOD_MASK }
+            elseif held and not (ev.type == "char" and ev.key == held.key) then
+                held = nil            -- another key
             end
             if name then out[#out + 1] = { name, ch } end
         end
     end
     if held then
-        if not input.isKeyDown(held.key) then
+        local t = now()
+        if not input.isKeyDown(held.key) or (input.getButtons() & MOD_MASK) ~= held.mods or
+           t - held.seen > REPEAT_ALIVE then
             held = nil
-        elseif now() >= held.next then
+        elseif t >= held.next then
             out[#out + 1] = { held.name }
-            held.next = now() + REPEAT_RATE
+            held.next = t + REPEAT_RATE
         end
     end
     return out
@@ -744,17 +753,26 @@ end
 
 -- ── Progress ─────────────────────────────────────────────────────────────────
 
+-- Returns true when Esc was pressed (a search through files stops then).
 local last_progress = 0
 local function progress(label, done, total)
     local t = now()
-    if t - last_progress < 150 then return end
+    if t - last_progress < 150 then return false end
     last_progress = t
+    input.update()
+    local cancel = false
+    while true do
+        local ev = input.pollEvent()
+        if not ev then break end
+        if ev.type == "down" and KEYS[ev.key or 0] == "esc" then cancel = true end
+    end
     bar()
     local pct = total > 0 and math.floor(done / total * 100) or 0
     disp.drawText(6, TY, string.format("%s  %d%%", label, pct), C_TEXT, C_BAR)
     disp.fillRect(220, FOOT_Y + 6, 94, 6, C_FIELD)
     disp.fillRect(220, FOOT_Y + 6, (94 * pct) // 100, 6, C_ACCENT)
     disp.flush()
+    return cancel
 end
 
 -- ── Host ─────────────────────────────────────────────────────────────────────
