@@ -467,10 +467,12 @@ end
 -- ── Pick (a list in the terminal area) ───────────────────────────────────────
 
 local theme = View.theme
-local function list_row(left, right, selected, dim, width)
+local C_RIGHT_SEL = { 190, 200, 230 }
+local function list_row(left, right, selected, dim, width, header)
     local chars, fgs, bgs = {}, {}, {}
     local bg = selected and theme.sel_bg or theme.bg
     local lfg = dim and theme.dim or theme.fg
+    if header then lfg = theme.op; bg = theme.line_bg end
     right = right or ""
     local maxr = math.max(0, width - #left - 3)
     if #right > maxr then right = maxr > 3 and (".." .. right:sub(-(maxr - 2))) or "" end
@@ -482,7 +484,7 @@ local function list_row(left, right, selected, dim, width)
     put(" " .. left, lfg)
     local pad = width - n - #right
     if pad > 0 then put(string.rep(" ", pad), lfg) end
-    put(right, theme.gutter_fg)
+    put(right, selected and C_RIGHT_SEL or theme.gutter_fg)
     return View.encode(chars, fgs, bgs, n)
 end
 
@@ -495,17 +497,40 @@ local function pick(title, items, opts)
     local show_filter = opts.filter
     local list_rows = show_filter and ROWS - 1 or ROWS
 
+    -- headers and tips are shown but never chosen
+    local function choosable(vi)
+        local it = vis[vi] and items[vis[vi]]
+        return it and not it.header and not it.info
+    end
+    local function step(dir)
+        local n = #vis
+        if n == 0 then return end
+        local s = sel
+        for _ = 1, n do
+            s = s + dir
+            if s < 1 then s = n elseif s > n then s = 1 end
+            if choosable(s) then sel = s; return end
+        end
+    end
+    local function settle(dir)
+        if #vis == 0 then sel = 1; return end
+        if sel > #vis then sel = #vis end
+        if sel < 1 then sel = 1 end
+        if not choosable(sel) then step(dir or 1) end
+    end
+
     local function refilter()
         vis = {}
         local f = filter:lower()
         for i, it in ipairs(items) do
-            if f == "" or it.label:lower():find(f, 1, true) or
-               (it.right and it.right:lower():find(f, 1, true)) then
+            if f == "" then
+                vis[#vis + 1] = i
+            elseif not it.header and (it.label:lower():find(f, 1, true) or
+               (it.right and it.right:lower():find(f, 1, true))) then
                 vis[#vis + 1] = i
             end
         end
-        if sel > #vis then sel = #vis end
-        if sel < 1 then sel = 1 end
+        settle(1)
     end
 
     if opts.selected then sel = opts.selected end
@@ -537,7 +562,8 @@ local function pick(title, items, opts)
             local vi = top + r - 1
             local it = vis[vi] and items[vis[vi]]
             if it then
-                rows[#rows + 1] = list_row(it.label, it.right, vi == sel, it.dim, width)
+                rows[#rows + 1] = list_row(it.label, it.right, vi == sel and not it.header,
+                    it.dim or it.info, width, it.header)
             else
                 rows[#rows + 1] = ""
             end
@@ -561,13 +587,13 @@ local function pick(title, items, opts)
             if name == "esc" then
                 if filter ~= "" then filter = ""; refilter() else return nil end
             elseif name == "enter" then
-                if n > 0 then return vis[sel] end
-            elseif name == "up" then sel = sel > 1 and sel - 1 or n
-            elseif name == "down" then sel = sel < n and sel + 1 or 1
-            elseif name == "pgup" or name == "C-up" then sel = math.max(1, sel - list_rows)
-            elseif name == "pgdn" or name == "C-down" then sel = math.min(n, sel + list_rows)
-            elseif name == "home" then sel = 1
-            elseif name == "end" then sel = n
+                if n > 0 and choosable(sel) then return vis[sel] end
+            elseif name == "up" then step(-1)
+            elseif name == "down" then step(1)
+            elseif name == "pgup" or name == "C-up" then sel = math.max(1, sel - list_rows); settle(-1)
+            elseif name == "pgdn" or name == "C-down" then sel = math.min(n, sel + list_rows); settle(1)
+            elseif name == "home" then sel = 1; settle(1)
+            elseif name == "end" then sel = n; settle(-1)
             elseif name == "bksp" then
                 if #filter > 0 then filter = filter:sub(1, -2); refilter() end
             elseif name == "char" and show_filter then
@@ -659,11 +685,11 @@ local function write_file(path, data)
     return true
 end
 
-local last_state_save = 0
+local last_state_save = nil
 local function save_state(force)
     if not ed.state_dirty and not force then return end
     local t = now()
-    if not force and t - last_state_save < 3000 then return end
+    if not force and last_state_save and t - last_state_save < 1000 then return end
     last_state_save = t
     ed.state_dirty = false
     write_file(STATE_PATH, ed:state_text())

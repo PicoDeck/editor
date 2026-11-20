@@ -733,7 +733,7 @@ cmd("newline", "New line", function(ed)
             ed:insert_at_cursor("\n" .. indent .. extra)
         end
     end)
-end)
+end, { hidden = true })
 bind("newline", "enter")
 
 cmd("tab", "Indent / insert tab", function(ed)
@@ -1947,7 +1947,7 @@ cmd("info", "File info / word count", function(ed)
 end, { ro = true })
 bind("info", "A-d", "C-S-c")
 
-cmd("help", "Help: all commands and keys", function(ed) ed:palette("Help: commands & keys") end, { ro = true })
+cmd("help", "Help: all commands and keys", function(ed) ed:palette("Help: commands & keys") end, { ro = true, hidden = true })
 cmd("palette", "Command menu", function(ed) ed:palette("Commands") end, { ro = true, hidden = true })
 bind("help", "f1")
 bind("palette", "C-p", "A-m")
@@ -1960,23 +1960,74 @@ cmd("escape", "Cancel selection / close", function(ed)
 end, { ro = true, hidden = true })
 bind("escape", "esc")
 
-function Editor:palette(title)
+local SECTIONS = {
+    { "File", { "save", "save_as", "open", "open_path", "switch", "new",
+        "next_file", "prev_file", "close", "revert", "insert_file", "info", "quit" } },
+    { "Edit", { "undo", "redo", "cut", "copy", "paste", "mark", "select_all",
+        "select_line", "duplicate", "move_up", "move_down", "comment",
+        "indent", "unindent", "delete_word_left", "delete_word_right",
+        "delete_to_end", "join", "justify", "upper", "lower", "sort", "trim",
+        "tabs_to_spaces", "spaces_to_tabs", "insert_date", "overwrite" } },
+    { "Search", { "find", "find_next", "find_prev", "replace", "clear_search",
+        "goto", "match_bracket" } },
+    { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
+        "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
+        "tab_width", "toggle_spaces", "toggle_autoindent", "fill_col",
+        "line_endings", "toggle_backup" } },
+    { "Move", { "word_left", "word_right", "home", "end", "page_up",
+        "page_down", "top", "bottom" } },
+}
+Editor.SECTIONS = SECTIONS
+
+local TIPS = {
+    "Select: Ctrl+Space sets a mark, then move",
+    "Shift+Tab = Home, Shift+Del = End",
+    "Shift+Up/Down = Page up/down",
+    "Shift+Enter = Insert (overwrite mode)",
+    "Find: Ctrl+E case, Ctrl+R pattern, Ctrl+T word",
+    "Find again: Ctrl+G; previous: Ctrl+Shift+G",
+    "Paths: Tab completes, // starts again at /",
+    "Esc: drops the selection, then closes the file",
+    "Cut with nothing selected cuts the line",
+}
+
+function Editor:palette_items()
     local items = {}
-    for _, id in ipairs(ORDER) do
+    local listed = {}
+    local function add(id)
         local c = CMDS[id]
-        if not c.hidden then
-            local label = c.name
-            if c.setting then label = label .. (self.settings[c.setting] and "  [on]" or "  [off]") end
-            if id == "tab_width" then label = "Tab width: " .. self.settings.tab_width end
-            if id == "fill_col" then label = "Justify width: " .. self.settings.fill_col .. "..." end
-            if id == "line_endings" then label = "Line endings: " .. (self.doc.crlf and "CRLF" or "LF") end
-            if id == "language" then label = "Syntax: " .. self.doc.lang.name .. "..." end
-            if id == "font" then label = "Font: " .. (self.settings.font == 0 and "regular" or "bold") end
-            items[#items + 1] = { label = label, right = Editor.cmd_keys(id), id = id }
-        end
+        if not c or c.hidden or listed[id] then return end
+        listed[id] = true
+        local label = c.name
+        if c.setting then label = label .. (self.settings[c.setting] and "  [on]" or "  [off]") end
+        if id == "tab_width" then label = "Tab width: " .. self.settings.tab_width end
+        if id == "fill_col" then label = "Justify width: " .. self.settings.fill_col .. "..." end
+        if id == "line_endings" then label = "Line endings: " .. (self.doc.crlf and "CRLF" or "LF") end
+        if id == "language" then label = "Syntax: " .. self.doc.lang.name .. "..." end
+        if id == "font" then label = "Font: " .. (self.settings.font == 0 and "regular" or "bold") end
+        items[#items + 1] = { label = label, right = Editor.cmd_keys(id), id = id }
     end
+    for _, sec in ipairs(SECTIONS) do
+        items[#items + 1] = { label = sec[1], header = true }
+        for _, id in ipairs(sec[2]) do add(id) end
+    end
+    local other = {}
+    for _, id in ipairs(ORDER) do
+        if not listed[id] and not CMDS[id].hidden then other[#other + 1] = id end
+    end
+    if #other > 0 then
+        items[#items + 1] = { label = "Other", header = true }
+        for _, id in ipairs(other) do add(id) end
+    end
+    items[#items + 1] = { label = "Tips", header = true }
+    for _, t in ipairs(TIPS) do items[#items + 1] = { label = t, info = true } end
+    return items
+end
+
+function Editor:palette(title)
+    local items = self:palette_items()
     local i = self.host.pick(title, items, { filter = true })
-    if not i then return end
+    if not i or not items[i].id then return end
     self:run(items[i].id)
 end
 

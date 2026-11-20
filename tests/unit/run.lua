@@ -603,6 +603,25 @@ test("palette runs a command", function()
     eq(ed.settings.wrap, true)
 end)
 
+test("help lists every command once, in its section", function()
+    local ed = make(nil)
+    local seen = {}
+    for _, it in ipairs(ed:palette_items()) do
+        if it.header then ok(it.label ~= "Other", "a command has no section") end
+        if it.id then
+            ok(not seen[it.id], "listed twice: " .. it.id)
+            seen[it.id] = true
+        end
+    end
+    for _, id in ipairs(Editor.ORDER) do
+        if not Editor.CMDS[id].hidden then ok(seen[id], "not listed: " .. id) end
+    end
+end)
+
+test("every key binding names a command", function()
+    for k, id in pairs(Editor.KEYMAP) do ok(Editor.CMDS[id], k .. " -> " .. id) end
+end)
+
 test("key labels", function()
     eq(Editor.key_label("C-S-s"), "Ctrl+Shift+S")
     eq(Editor.key_label("A-x"), "Alt+X")

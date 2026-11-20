@@ -2,7 +2,12 @@ PICODECK_ROOT ?= $(HOME)/Projects/PicoDeck/picodeck
 export PICODECK_ROOT
 VERSION := $(shell python3 -c 'import json; print(json.load(open("app.json"))["version"])')
 
-.PHONY: e2e zip clean
+.PHONY: test e2e zip clean
+
+# Host tests: the editor driven with synthetic keys (any Lua 5.4).
+test:
+	lua tests/unit/run.lua
+
 
 # Simulator tests: needs PicoDeck's simulator (make simulator in $(PICODECK_ROOT)).
 e2e:

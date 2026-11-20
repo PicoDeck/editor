@@ -76,3 +76,109 @@ def test_editor_shows_the_row_it_is_typing_on(simulator):
     """It asked for 24 rows inside bounds that hold 23, so its last row never
     drew: the line being typed at the bottom of the window was invisible."""
     assert _typed_line_shows(simulator, 21, 22) > 20
+
+
+# ── Editing, end to end ──────────────────────────────────────────────────────
+# The editor's logic has host tests (tests/unit); these check it is wired to
+# the device: keys reach it, prompts work, files land on the card.
+
+from pathlib import Path
+
+DATA = "data/" + __import__("conftest").APP_ID
+
+
+def _key(sim, k):
+    seq = sim.keypress(k)["input_seq"]
+    sim.wait_input_consumed(seq)
+
+
+def _type(sim, text):
+    for ch in text:
+        _key(sim, "\n" if ch == "\n" else ch)
+
+
+def _ctrl(sim, k, shift=False):
+    sim.call("inject_button", {"button": "ctrl", "action": "press"})
+    if shift:
+        sim.call("inject_button", {"button": "shift", "action": "press"})
+    _key(sim, k)
+    if shift:
+        sim.call("inject_button", {"button": "shift", "action": "release"})
+    sim.call("inject_button", {"button": "ctrl", "action": "release"})
+
+
+def _rows(sim):
+    time.sleep(0.3)
+    return sim.get_terminal_buffer()["lines"]
+
+
+def _card(sim, rel):
+    return Path(sim.sd_card_path) / rel
+
+
+def _quit(sim):
+    sim.exit_app()
+    sim.wait_for_exit(timeout=10)
+
+
+def test_type_save_and_find_it_on_the_card(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "hello\nworld")
+    _ctrl(simulator, "s")
+    time.sleep(0.3)
+    _type(simulator, "t.txt\n")
+    time.sleep(0.3)
+    assert _card(simulator, DATA + "/t.txt").read_text() == "hello\nworld\n"
+    _quit(simulator)
+
+
+def test_undo_takes_back_a_word(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "one two")
+    assert _rows(simulator)[0] == "one two"
+    _ctrl(simulator, "z")
+    assert _rows(simulator)[0] == "one"
+    _ctrl(simulator, "y")
+    assert _rows(simulator)[0] == "one two"
+    _quit(simulator)
+
+
+def test_replace_all_and_save(simulator):
+    stage(simulator)
+    path = _card(simulator, DATA + "/pets.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("a cat\nthe cat sat\n")
+    simulator.launch_app(APP)
+    time.sleep(0.8)
+    _key(simulator, "enter")       # the browser opens in the data dir: pets.txt
+    time.sleep(0.4)
+    assert _rows(simulator)[0] == "a cat"
+    _ctrl(simulator, "r")
+    _type(simulator, "cat\ndog\n")
+    _key(simulator, "a")           # replace all
+    _ctrl(simulator, "s")
+    time.sleep(0.3)
+    assert path.read_text() == "a dog\nthe dog sat\n"
+    _quit(simulator)
+
+
+def test_recent_files_start_screen(simulator):
+    test_type_save_and_find_it_on_the_card(simulator)
+    simulator.launch_app(APP)
+    time.sleep(0.8)
+    rows = _rows(simulator)
+    assert any("t.txt" in r for r in rows), rows
+    _key(simulator, "enter")       # the newest recent file is selected
+    rows = _rows(simulator)
+    assert rows[:2] == ["hello", "world"]
+    _quit(simulator)
+
+
+def test_help_list_turns_on_line_numbers(simulator):
+    _open_new_file(simulator)
+    _type(simulator, "abc")
+    _key(simulator, "f1")
+    _type(simulator, "line num")
+    _key(simulator, "\n")
+    assert _rows(simulator)[0].strip() == "1 abc"
+    _quit(simulator)

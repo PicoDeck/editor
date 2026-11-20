@@ -1,27 +1,90 @@
 # Text Editor
 
-A nano-like text editor for [PicoDeck](https://picodeck.net) on the
+A nano-style text editor for [PicoDeck](https://picodeck.net) on the
 ClockworkPi PicoCalc. It edits any file on the SD card (it has the
-`root-filesystem` requirement), and handles large files, word wrap, line
-numbers and several fonts.
+`root-filesystem` requirement).
+
+- Several files open at once, with a recent-files list that remembers where
+  you were in each file
+- Undo and redo
+- Cut, copy and paste. Cutting with nothing selected cuts the whole line,
+  and several cuts in a row collect together, as in nano.
+- Selection with a mark (Ctrl+Space, then move), since the keyboard has no
+  Shift+arrows
+- Find (case, Lua pattern and whole-word options), find next and previous,
+  replace with a confirmation for each match or all at once, and go to line
+- Syntax colours for Lua, Python, C/C++, JavaScript/JSON, shell, Makefiles,
+  INI/TOML/YAML, Markdown, HTML/XML, CSS and diffs
+- Auto-indent, smart Home, a closing brace that dedents, comment toggling,
+  justify, move or duplicate lines, sort, change case and trim whitespace
+- Word wrap, line numbers, whitespace display and a current-line highlight
+- Tabs and UTF-8 shown properly and saved back unchanged; CRLF files stay
+  CRLF
+- Saves are atomic: the file is written beside the old one, then swapped in,
+  with an optional backup (`file~`)
+- Files too big to load (over 384 KB, or more than memory allows) open
+  read-only, a screen at a time
+- F1 lists every command and its keys. Type to filter the list, then press
+  Enter to run the selected command.
 
 ## Keys
 
-| Key | Action |
+The PicoCalc keyboard has no Home, End or Page keys of its own. Shift turns
+other keys into them: Shift+Tab is **Home**, Shift+Del is **End**,
+Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
+
+| File | |
 |---|---|
-| Ctrl+S | Save |
+| Ctrl+S | Save (asks for a name the first time) |
+| Ctrl+Shift+S, Alt+S | Save as |
 | Ctrl+O | Open a file |
 | Ctrl+N | New file |
-| Ctrl+Q | Quit |
-| Ctrl+K | Delete the current line |
-| Arrows | Move the cursor |
-| Ctrl+Left / Ctrl+Right | Jump a word |
-| Ctrl+Up / Ctrl+Down | Page up / page down |
-| F1 | Help |
-| F2 | Word wrap on or off |
-| F3 | Line numbers on or off |
-| F4 | Next font |
-| Esc | Close the help, else quit |
+| Ctrl+E, F5 | Switch between open and recent files |
+| Alt+. / Alt+, | Next / previous open file |
+| Ctrl+Q | Close the file (the editor quits after the last one) |
+| Alt+Q | Quit, asking about each unsaved file |
+
+| Edit | |
+|---|---|
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+Space, Ctrl+B | Set the mark: moving then selects |
+| Ctrl+A | Select all |
+| Ctrl+X, Ctrl+K | Cut (the line when nothing is selected) |
+| Ctrl+C | Copy (the line when nothing is selected) |
+| Ctrl+V, Ctrl+U | Paste |
+| Ctrl+D | Duplicate the line or selection |
+| Alt+Up / Alt+Down | Move lines up / down |
+| Tab / Ctrl+Tab | Indent / unindent (the selected lines) |
+| Ctrl+/ | Comment or uncomment lines |
+| Ctrl+J | Justify the paragraph |
+| Ctrl+Bksp / Ctrl+Del | Delete a word back / forward |
+| Insert (Shift+Enter) | Overwrite mode |
+
+| Search | |
+|---|---|
+| Ctrl+F, Ctrl+W | Find. In the prompt: Ctrl+E case, Ctrl+R Lua pattern, Ctrl+T whole word |
+| Ctrl+G / Ctrl+Shift+G | Find next / previous |
+| Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
+| Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line) |
+| Ctrl+] | Jump to the matching bracket |
+
+| View and moving | |
+|---|---|
+| F1, Ctrl+P | Help: every command and its keys |
+| F2 / F3 / F4 | Word wrap / line numbers / font |
+| Ctrl+Left / Ctrl+Right | Word left / right |
+| Home (Shift+Tab) | Start of the text, then of the line |
+| End (Shift+Del) | End of the line |
+| PgUp / PgDn, Ctrl+Up / Ctrl+Down | Page up / down |
+| Esc | Drop the selection, then close the file |
+
+In prompts, Up and Down step through the history, Tab completes a path, and
+`//` starts the path again at `/`. The system menu has Save, Save all and
+quit, and Quit without saving.
+
+Settings, recent files and prompt history are kept in
+`/data/net.picodeck.editor/state.txt`, and the clipboard in `clipboard.txt`
+beside it.
 
 ## Install
 
@@ -29,6 +92,11 @@ From the **App Store** on the device (firmware 0.7.0 or later), or copy the
 files listed in `files.txt` to `/apps/editor/` on the SD card.
 
 ## Development
+
+`make test` runs the host tests (`lua tests/unit/run.lua`; any Lua 5.4).
+Everything but `main.lua` is plain Lua with no device calls, so the tests
+drive the whole editor with synthetic keys, an in-memory filesystem and a
+scripted host.
 
 `make e2e` runs the tests in PicoDeck's simulator. It needs a PicoDeck
 checkout with the simulator built (`make simulator` there), at
