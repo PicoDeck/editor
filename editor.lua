@@ -1924,6 +1924,116 @@ end)
 bind("macro_record", "f8", "A-:", "A-S-;")
 bind("macro_play", "f9", "A-;")
 
+-- ── Find in files ──
+-- Search every text file under a folder (not hidden ones, not binary ones,
+-- none over 256 KB) and list the matching lines; Enter opens one there.
+
+local BINARY_EXT = { png = true, jpg = true, jpeg = true, bmp = true, gif = true,
+    bin = true, elf = true, uf2 = true, zip = true, wav = true, mp3 = true,
+    qoa = true, mod = true, avi = true, pfn = true, o = true, a = true, so = true,
+    tic = true, sig = true, dat = true }
+local GREP_FILE_LIMIT = 256 * 1024
+
+function Editor:grep(needle, dir, progress)
+    local fs = fileio.fs
+    local results = {}
+    local files, scanned = {}, 0
+    local function walk(path, depth)
+        if depth > 6 or #files > 800 then return end
+        local ok, entries = pcall(fs.listDir, path)
+        if not ok or type(entries) ~= "table" then return end
+        for _, e in ipairs(entries) do
+            if e.name:sub(1, 1) ~= "." then
+                local full = (path == "/" and "" or path) .. "/" .. e.name
+                if e.is_dir then
+                    walk(full, depth + 1)
+                else
+                    local ext = e.name:match("%.([%w]+)$")
+                    if not (ext and BINARY_EXT[ext:lower()]) and not e.name:match("~new$") then
+                        files[#files + 1] = full
+                    end
+                end
+            end
+        end
+    end
+    walk(dir, 0)
+    for i, path in ipairs(files) do
+        if progress then progress(i, #files) end
+        local size = fs.size(path) or 0
+        if size <= GREP_FILE_LIMIT then
+            local r = fileio.load(path)
+            if r and not (r.lines[1] or ""):find("%z") then
+                scanned = scanned + 1
+                for y, line in ipairs(r.lines) do
+                    local ms, me = self:find_in(line, needle, 1)
+                    if ms then
+                        results[#results + 1] = { path = path, y = y, s = ms, e = me, text = line }
+                        if #results >= 300 then return results, scanned, true end
+                    end
+                end
+            end
+        end
+    end
+    return results, scanned, false
+end
+
+function Editor:show_grep()
+    local g = self.grep_results
+    if not g or #g.list == 0 then self:message("No results to show"); return end
+    local items = {}
+    for i, r in ipairs(g.list) do
+        local text = r.text:gsub("^%s+", ""):gsub("\t", " ")
+        items[i] = { label = fileio.basename(r.path) .. ":" .. r.y .. "  " .. text,
+                     right = "", r = r }
+    end
+    local title = string.format("%d match%s for %s", #g.list, #g.list == 1 and "" or "es", g.needle)
+    if g.more then title = title .. " (first 300)" end
+    local i = self.host.pick(title, items, { selected = g.last or 1, filter = true })
+    if not i then return end
+    g.last = i
+    local r = items[i].r
+    local d = self:open_path(r.path)
+    if not d then return end
+    d.cy = math.min(r.y, d.buf:count())
+    local line = d.buf:line(d.cy)
+    if line == r.text then
+        self:select_match(d.cy, r.s, r.e)
+    else
+        d.cx = 1
+        self:clear_mark()
+    end
+    self:scroll_to_cursor()
+    self:place_cursor_row(self.rows // 3)
+end
+
+cmd("grep", "Find in files...", function(ed)
+    local sel = ed:selected_text()
+    local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
+    local needle = ed.host.prompt("Find in files:", default, {
+        history = ed.hist.find, toggles = ed:search_toggles(), select = true })
+    if not needle or needle == "" then return end
+    local dir = ed.host.prompt("In folder:", ed:base_dir(), {
+        history = ed.hist.path, complete = "path" })
+    if not dir then return end
+    dir = ed:resolve(dir) or "/"
+    if dir ~= "/" and dir:sub(-1) == "/" then dir = dir:sub(1, -2) end
+    local fs = fileio.fs
+    if fs.isDir and not fs.isDir(dir) then ed:error("No folder " .. dir); return end
+    push_hist(ed.hist.find, needle)
+    ed.search.text = needle
+    ed.state_dirty = true
+    local progress = ed.host.progress and function(i, n)
+        ed.host.progress("Searching " .. n .. " files", i, n)
+    end
+    local list, scanned, more = ed:grep(needle, dir, progress)
+    ed.grep_results = { list = list, needle = needle, more = more }
+    if #list == 0 then ed:message("No match in " .. scanned .. " files under " .. dir); return end
+    ed:show_grep()
+end, { ro = true })
+cmd("grep_results", "Find in files: results again", function(ed) ed:show_grep() end, { ro = true })
+bind("grep", "C-S-f")
+bind("grep_results", "C-S-e")
+
 -- ── Back and forward ──
 -- Commands that jump (go to line, find, the bracket, the ends, bookmarks,
 -- other files) leave the place they left on a back list; Alt+Left goes
@@ -2011,7 +2121,6 @@ cmd("check", "Check syntax (Lua, JSON)", function(ed)
     local okc, line, msg = ed:check(d)
     if okc == nil then ed:message("No syntax check for " .. d.lang.name); return end
     if okc then ed:message(d.lang.name .. " syntax OK"); return end
-    ed:push_jump(here(ed))
     d.cy, d.cx = line, 1
     ed:clear_mark()
     ed:clamp_cursor()
@@ -2536,7 +2645,7 @@ local SECTIONS = {
         "delete_to_end", "join", "justify", "upper", "lower", "sort", "trim",
         "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "overwrite",
         "macro_record", "macro_play" } },
-    { "Search", { "find", "find_next", "find_prev", "replace", "clear_search",
+    { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
         "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
         "prev_bookmark", "check" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
@@ -2610,7 +2719,7 @@ end
 local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true,
     match_bracket = true, top = true, bottom = true, next_bookmark = true,
     prev_bookmark = true, switch = true, next_file = true, prev_file = true,
-    open = true, open_path = true }
+    open = true, open_path = true, grep = true, grep_results = true, check = true }
 
 function Editor:run(id)
     local c = CMDS[id]

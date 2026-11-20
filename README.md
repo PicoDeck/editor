@@ -77,6 +77,8 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+F, Ctrl+W | Find, moving to the first match as you type. In the prompt: Ctrl+E case, Ctrl+R Lua pattern, Ctrl+T whole word |
 | Ctrl+G / Ctrl+Shift+G | Find next / previous |
 | Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
+| Ctrl+Shift+F | Find in files under a folder; Enter opens a match at its line |
+| Ctrl+Shift+E | The find-in-files results again |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
 | Alt+] | Jump to the matching bracket |
 | Alt+Left / Alt+Right | Back / forward through jumps (go to line, find, bracket, bookmarks, files) |

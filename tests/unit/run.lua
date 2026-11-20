@@ -830,6 +830,24 @@ test("view only stops edits", function()
     ok(ed.msg_err)
 end)
 
+test("find in files lists matches and opens one at its line", function()
+    local files = {
+        ["/p/a.lua"] = "local x = 1\nprint(x)\n",
+        ["/p/sub/b.txt"] = "nothing\nhere x marks\n",
+        ["/p/img.png"] = "x x x",
+        ["/p/.git/c"] = "x",
+    }
+    local ed = make(nil, { prompt = { "x", "/p" }, pick = { function(title, items)
+        eq(#items, 3)
+        eq(items[3].label, "b.txt:2  here x marks")
+        return 3
+    end } }, files)
+    ed:key("C-S-f")
+    eq(ed.doc.path, "/p/sub/b.txt")
+    eq(ed.doc.cy, 2)
+    eq(ed:selected_text(), "x")
+end)
+
 test("goto percent", function()
     local ed = make(string.rep("l\n", 100), { prompt = { "50%" } })
     ed:key("C-l")
