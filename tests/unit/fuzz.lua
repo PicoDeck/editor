@@ -16,8 +16,15 @@ local syntax = require("syntax")
 local function make(text)
     local fs = H.memfs({ ["/t/a.lua"] = text })
     fileio.fs = fs
-    local host = H.host({ ask = setmetatable({}, { __index = function() return "n" end,
-                                                   __len = function() return 1 end }) })
+    local function answer(label)
+        if math.random(4) == 1 then return false end      -- cancelled
+        if label:find("Character code") then return "e9" end
+        if label:find("folder") then return "/t" end
+        return "x"
+    end
+    local always = function(v) return setmetatable({}, { __index = function() return v end,
+                                                        __len = function() return 1 end }) end
+    local host = H.host({ ask = always("n"), prompt = always(answer), pick = always(function() return 1 end) })
     local ed = Editor.new(host)
     ed:open_path("/t/a.lua")
     ed.doc.lang, ed.doc.lang_key = syntax.get("lua"), "lua"
@@ -29,7 +36,8 @@ local EDIT_KEYS = { {"char","a"}, {"char","b"}, {"char"," "}, {"char","{"}, {"ch
   {"C-/"}, {"A-S-j"}, {"C-]"}, {"C-space"}, {"left"}, {"right"}, {"up"}, {"down"}, {"home"}, {"end"},
   {"C-z"}, {"C-y"}, {"insert"}, {"A-S-u"}, {"C-bksp"}, {"C-del"}, {"C-left"}, {"C-right"},
   {"C-c"}, {"C-tab"}, {"C-home"}, {"C-end"}, {"esc"}, {"C-a"}, {"pgdn"}, {"pgup"}, {"C-j"}, {"A-insert"},
-  {"A-k"}, {"A-t"}, {"A-left"}, {"A-right"}, {"f8"}, {"f9"} }
+  {"A-k"}, {"A-t"}, {"A-left"}, {"A-right"}, {"f8"}, {"f9"}, {"char","("}, {"char",")"},
+  {"char","\""}, {"char","'"}, {"A-v"}, {"C-S-f"} }
 
 local VIEW_KEYS = { {"char","a"}, {"char","("}, {"char",")"}, {"char"," "}, {"char","\t"}, {"char","\""},
   {"enter"}, {"bksp"}, {"del"}, {"C-k"}, {"C-u"}, {"left"}, {"right"}, {"up"}, {"down"}, {"home"}, {"end"},
@@ -51,6 +59,10 @@ local function fuzz_edits(seed)
         end
         local ed = make(table.concat(init, "\n") .. "\n")
         ed.settings.wrap = math.random(2) == 1
+        ed.settings.auto_pair = math.random(2) == 1
+        ed.settings.hard_wrap = math.random(3) == 1
+        ed.settings.fill_col = math.random(8, 20)
+        ed.settings.expand_tabs = math.random(2) == 1
         local orig = table.concat(ed.doc.buf.lines, "\n")
         local log = {}
         for _ = 1, 60 do
