@@ -154,6 +154,25 @@ function M.save(path, lines, opts)
     return true, total
 end
 
+-- Write a header line then lines (a recovery copy). true or false, err.
+function M.write_lines(path, header, lines)
+    local fs = M.fs
+    local f, err = fs.open(path, "w")
+    if not f then return false, err or "cannot write" end
+    local ok = fs.write(f, header .. "\n") == #header + 1
+    local n = #lines
+    local i = 1
+    while ok and i <= n do
+        local j = math.min(n, i + 63)
+        local data = table.concat(lines, "\n", i, j) .. "\n"
+        ok = fs.write(f, data) == #data
+        i = j + 1
+    end
+    fs.close(f)
+    if not ok then fs.delete(path); return false, "write failed" end
+    return true
+end
+
 -- ── Pager: read-only view of a big file ──────────────────────────────────────
 -- The line index keeps the byte offset of every STRIDE-th line; a window of
 -- lines around the one asked for is read on demand.

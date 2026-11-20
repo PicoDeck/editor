@@ -448,9 +448,51 @@ function Editor:insert_at_cursor(text)
     d.cy, d.cx = d.buf:insert(d.cy, d.cx, text)
 end
 
+-- Indent with spaces?, and how many. A file whose lines are indented one
+-- way keeps that way (detect_indent); otherwise the settings decide.
+function Editor:indent_style()
+    local d = self.doc
+    if d.indent_spaces ~= nil then return d.indent_spaces, d.indent_width or self.settings.tab_width end
+    return self.settings.expand_tabs, self.settings.tab_width
+end
+
 function Editor:indent_unit()
-    if self.settings.expand_tabs then return string.rep(" ", self.settings.tab_width) end
+    local spaces, w = self:indent_style()
+    if spaces then return string.rep(" ", w) end
     return "\t"
+end
+
+-- Look at how a file's lines are indented: tabs, or spaces and how many.
+-- Returns nil when it has too few indented lines to tell.
+function Editor.detect_indent(buf)
+    local tabs, spaces, n = 0, 0, math.min(buf:count(), 2000)
+    local widths = {}
+    for y = 1, n do
+        local line = buf:line(y)
+        local c = line:byte(1)
+        if c == 9 then
+            tabs = tabs + 1
+        elseif c == 32 then
+            local lead = #line:match("^ *")
+            if lead >= 2 and line:byte(lead + 1) and line:byte(lead + 1) ~= 9 and
+               line:sub(lead + 1, lead + 1) ~= "*" then   -- not a C comment's " *"
+                spaces = spaces + 1
+                widths[#widths + 1] = lead
+            end
+        end
+    end
+    if tabs + spaces < 3 then return nil end
+    if tabs >= spaces then return false end
+    -- the width: the largest of 8, 4, 2 that nine in ten indents divide by
+    for _, w in ipairs({ 8, 4, 3, 2 }) do
+        local fit, has = 0, false
+        for _, l in ipairs(widths) do
+            if l % w == 0 then fit = fit + 1 end
+            if l == w then has = true end
+        end
+        if has and fit * 10 >= #widths * 9 then return true, w end
+    end
+    return true, 4
 end
 
 -- ── Commands ─────────────────────────────────────────────────────────────────
@@ -677,8 +719,9 @@ function Editor:type_char(ch)
         local before = line:sub(1, d.cx - 1)
         if before ~= "" and before:match("^[ \t]+$") and d.cx == #line + 1 then
             local new
+            local _, iw = self:indent_style()
             if before:sub(-1) == "\t" then new = before:sub(1, -2)
-            else new = before:sub(1, math.max(0, #before - self.settings.tab_width)) end
+            else new = before:sub(1, math.max(0, #before - iw)) end
             buf:delete(d.cy, 1, d.cy, d.cx)
             buf:insert(d.cy, 1, new)
             d.cx = #new + 1
@@ -745,9 +788,9 @@ cmd("tab", "Indent / insert tab", function(ed)
     if y1 and y2 > y1 then return ed:run("indent") end
     ed:change("edit", function()
         ed:delete_selection()
-        if ed.settings.expand_tabs then
+        local spaces, tw = ed:indent_style()
+        if spaces then
             local col = tu.col_of(d.buf:line(d.cy), d.cx, ed.settings.tab_width)
-            local tw = ed.settings.tab_width
             ed:insert_at_cursor(string.rep(" ", tw - col % tw))
         else
             ed:insert_at_cursor("\t")
@@ -761,7 +804,7 @@ local function indent_lines(ed, dir)
     local d = ed.doc
     local y1, y2 = ed:sel_lines()
     local unit = ed:indent_unit()
-    local tw = ed.settings.tab_width
+    local _, tw = ed:indent_style()
     ed:change("edit", function()
         for y = y1, y2 do
             local line = d.buf:line(y)
@@ -804,8 +847,8 @@ cmd("backspace", "Delete back", function(ed)
     if d.cx > 1 then
         local before = line:sub(1, d.cx - 1)
         local px
-        if ed.settings.expand_tabs and before:match("^ +$") then
-            local tw = ed.settings.tab_width
+        local spaces, tw = ed:indent_style()
+        if spaces and before:match("^ +$") then
             local n = #before % tw
             if n == 0 then n = tw end
             px = d.cx - n
@@ -1843,6 +1886,7 @@ function Editor:open_path(path)
         if not r then self:error("Cannot open " .. path .. ": " .. tostring(err)); return nil end
         d = new_doc(Buffer.new(r.lines), path)
         d.crlf, d.trailing_nl = r.crlf, r.trailing_nl
+        d.indent_spaces, d.indent_width = Editor.detect_indent(d.buf)
         set_lang(d)
         self:add_doc(d)
         self:message(string.format("%s: %d lines%s", fileio.basename(path), d.buf:count(),
@@ -1898,6 +1942,7 @@ function Editor:save_doc(d, ask)
     d.path = path
     self.last_dir = fileio.dir_of(path)
     d.buf:mark_saved()
+    self:drop_recovery(d)
     if renamed then set_lang(d) end
     self:remember(d)
     local n = d.buf:count()
@@ -1920,6 +1965,7 @@ function Editor:close_doc(d)
         end
     end
     self:remember(d)
+    self:drop_recovery(d)
     local i = self:doc_index(d)
     table.remove(self.docs, i)
     if #self.docs == 0 then
@@ -1941,6 +1987,120 @@ function Editor:quit_all()
     end
     self.quit = true
     return true
+end
+
+-- ── Recovery copies ──
+-- A modified document is copied to <data>/recover-<id>.txt when the keys
+-- stop for a while (main.lua calls autosave), and the copy is removed once
+-- the document is saved or closed. One still there at the next start (the
+-- battery ran out, the app was closed from the system menu) is offered on
+-- the start screen.
+
+local RECOVER_HEADER = "#editor-recovery v1 "
+Editor.RECOVER_LIMIT = 512 * 1024
+local uid = 0
+
+-- FNV-1a. Hex literals: the device's Lua has 32-bit integers, where a
+-- decimal 2166136261 would be a float and ~ would raise.
+local function fnv(s)
+    local h = 0x811C9DC5
+    for i = 1, #s do
+        h = ((h ~ s:byte(i)) * 16777619) & 0xFFFFFFFF
+    end
+    return h
+end
+
+function Editor:recovery_file(d)
+    local dir = self.host.data_dir and self.host.data_dir()
+    if not dir then return nil end
+    if not d.uid then uid = uid + 1; d.uid = uid end
+    local key = d.path or ("untitled-" .. d.uid .. "-" .. now(self))
+    if not d.recover_key or (d.path and d.recover_key ~= d.path) then d.recover_key = key end
+    return string.format("%s/recover-%08x.txt", dir, fnv(d.recover_key))
+end
+
+function Editor:drop_recovery(d)
+    local f = d.recover_file
+    if f and fileio.fs.exists(f) then fileio.fs.delete(f) end
+    d.recover_file, d.recovered_version = nil, nil
+end
+
+-- Copy every modified document whose copy is out of date. Returns how many.
+function Editor:autosave()
+    local n = 0
+    for _, d in ipairs(self.docs) do
+        local buf = d.buf
+        if not d.readonly and buf.lines then
+            if not buf:modified() then
+                if d.recover_file then self:drop_recovery(d) end
+            elseif d.recovered_version ~= buf.version and d.recover_skip ~= buf.version then
+                local bytes = 0
+                for i = 1, #buf.lines do bytes = bytes + #buf.lines[i] + 1 end
+                if bytes > Editor.RECOVER_LIMIT then
+                    d.recover_skip = buf.version
+                else
+                    local file = self:recovery_file(d)
+                    -- the file was renamed by Save as: its old copy goes
+                    if d.recover_file and d.recover_file ~= file then self:drop_recovery(d) end
+                    if file and fileio.write_lines(file, RECOVER_HEADER .. (d.path or "-"), buf.lines) then
+                        d.recover_file, d.recovered_version = file, buf.version
+                        n = n + 1
+                    end
+                end
+            end
+        end
+    end
+    return n
+end
+
+-- Recovery copies on the card: { {file=, path=, name=}, ... }
+function Editor:recoveries()
+    local dir = self.host.data_dir and self.host.data_dir()
+    local fs = fileio.fs
+    if not dir or not fs.listDir then return {} end
+    local ok, entries = pcall(fs.listDir, dir)
+    if not ok or type(entries) ~= "table" then return {} end
+    local out = {}
+    for _, e in ipairs(entries) do
+        if not e.is_dir and e.name:match("^recover%-%x+%.txt$") then
+            local file = dir .. "/" .. e.name
+            local f = fs.open(file, "r")
+            local head = f and fs.read(f, 300) or ""
+            if f then fs.close(f) end
+            local path = head:match("^" .. RECOVER_HEADER:gsub("%-", "%%-") .. "([^\n]*)\n")
+            if path then
+                if path == "-" then path = nil end
+                out[#out + 1] = { file = file, path = path,
+                                  name = path and fileio.basename(path) or "Untitled" }
+            end
+        end
+    end
+    return out
+end
+
+-- Open a recovery copy as a modified document (its own path, if it had one).
+function Editor:open_recovery(item)
+    local r, err = fileio.load(item.file)
+    if not r then self:error("Cannot read " .. item.file .. ": " .. tostring(err)); return nil end
+    table.remove(r.lines, 1)
+    if #r.lines == 0 then r.lines[1] = "" end
+    local d = new_doc(Buffer.new(r.lines), item.path)
+    d.buf:mark_unsaved()
+    d.recover_file = item.file
+    d.recover_key = item.path
+    if item.path then
+        local ex = self:find_doc(item.path)
+        if ex then
+            -- open already: the copy replaces nothing; it opens beside it
+            d.path = nil
+        end
+    end
+    d.indent_spaces, d.indent_width = Editor.detect_indent(d.buf)
+    set_lang(d)
+    self:add_doc(d)
+    self:restore_pos(d)
+    self:message("Recovered " .. self:doc_name(d) .. ": check it, then save")
+    return d
 end
 
 cmd("save", "Save", function(ed) ed:save_doc(ed.doc, false) end, { ro = true })
@@ -2056,7 +2216,10 @@ toggle("toggle_wrap", "Word wrap", "wrap", function(ed)
     ed.doc.top_seg = 1
 end)
 toggle("toggle_numbers", "Line numbers", "line_numbers")
-toggle("toggle_spaces", "Indent with spaces", "expand_tabs")
+toggle("toggle_spaces", "Indent with spaces", "expand_tabs", function(ed)
+    ed.doc.indent_spaces = ed.settings.expand_tabs
+    ed.doc.indent_width = nil
+end)
 toggle("toggle_autoindent", "Auto-indent", "auto_indent")
 toggle("toggle_syntax", "Syntax colours", "syntax")
 toggle("toggle_whitespace", "Show whitespace", "whitespace")

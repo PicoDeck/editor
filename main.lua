@@ -37,6 +37,7 @@ local C_SEL    = disp.rgb(44, 78, 150)
 local C_ON     = disp.rgb(120, 220, 140)
 
 local MSG_MS   = 4000
+local AUTOSAVE_MS = 8000  -- unsaved work is copied after this long without keys
 local IDLE_MS  = 520    -- just past the cursor's 500 ms blink; also the clock
 
 local FONTS = { [0] = "scientifica", [1] = "scientifica_bold" }
@@ -165,7 +166,10 @@ local function draw_status()
         return
     end
     local parts = { d.lang.name }
+    local spaces, iw = ed:indent_style()
+    parts[#parts + 1] = spaces and (iw .. "sp") or "tab"
     if d.crlf then parts[#parts + 1] = "CRLF" end
+    if ed.recording then parts[#parts + 1] = "REC" end
     if d.my and d.sticky then parts[#parts + 1] = "MARK" end
     if ed.overwrite then parts[#parts + 1] = "OVR" end
     if d.readonly then parts[#parts + 1] = "RO" end
@@ -705,6 +709,7 @@ end
 function host.default_dir()
     return (fs.appPath("x"):gsub("/x$", ""))
 end
+host.data_dir = host.default_dir
 function host.mem_free()
     local m = sys.getMemInfo()
     return m and m.psram_free
@@ -790,28 +795,36 @@ end
 local pending = nil   -- a system menu item's action, run by the main loop
 
 local function start_screen()
-    if #ed.recent == 0 then
+    local recs = ed:recoveries()
+    if #ed.recent == 0 and #recs == 0 then
         local p = host.browse(ed.last_dir)
         if p then ed:open_path(p) else ed:new_file() end
         return
     end
-    local items = {
-        { label = "New file", right = "" },
-        { label = "Open a file...", right = "browse the card" },
-    }
+    local items = {}
+    for _, r in ipairs(recs) do
+        items[#items + 1] = { label = "Recover " .. r.name, right = "unsaved changes", rec = r }
+    end
+    local first = #items + 1
+    items[#items + 1] = { label = "New file", right = "" }
+    items[#items + 1] = { label = "Open a file...", right = "browse the card", browse = true }
     for _, r in ipairs(ed.recent) do
         items[#items + 1] = { label = fileio.basename(r.path), right = r.path, path = r.path }
     end
     -- the editor has no document yet: give the header something to show
     ed:new_file()
-    local i = pick("Text Editor", items, { selected = 3, filter = true })
-    if not i or i == 1 then return end
-    if i == 2 then
+    local sel = #recs > 0 and 1 or math.min(#items, first + 2)
+    local i = pick("Text Editor", items, { selected = sel, filter = true })
+    if not i then return end
+    local it = items[i]
+    if it.rec then
+        ed:open_recovery(it.rec)
+    elseif it.browse then
         local p = host.browse(ed.last_dir)
         if p then ed:open_path(p) end
-        return
+    elseif it.path then
+        ed:open_path(it.path)
     end
-    ed:open_path(items[i].path)
 end
 
 local function run_key(name, ch)
@@ -845,6 +858,7 @@ local function main()
     sys.addMenuItem("Save all and quit", function() pending = "save_quit" end)
     sys.addMenuItem("Quit without saving", function()
         save_state(true)
+        for _, d in ipairs(ed.docs) do ed:drop_recovery(d) end
         sys.exit()
     end)
 
@@ -852,9 +866,11 @@ local function main()
 
     local last_draw = 0
     local drawn_msg = nil
+    local last_key = now()
     draw_editor()
     while not ed.quit do
         local keys = read_keys()
+        if #keys > 0 then last_key = now() end
         local tk = TIMING and #keys > 0 and sys.getTimeUs()
         for _, k in ipairs(keys) do
             run_key(k[1], k[2])
@@ -874,6 +890,15 @@ local function main()
         end
         if ed.quit then break end
         save_state(false)
+        -- copies of unsaved work, once the keys have stopped for a while
+        if now() - last_key > AUTOSAVE_MS then
+            last_key = now()
+            local ok, err = pcall(ed.autosave, ed)
+            if not ok then
+                if type(err) ~= "string" then error(err, 0) end
+                sys.log("autosave: " .. err)
+            end
+        end
         local t = now()
         local msg_gone = ed.msg and drawn_msg == ed.msg_time and t - ed.msg_time >= MSG_MS
         if #keys > 0 or t - last_draw >= IDLE_MS or msg_gone then

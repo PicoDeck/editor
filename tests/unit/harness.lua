@@ -151,6 +151,7 @@ function H.host(script)
     function host.pick(title, items, opts) return take("pick", title, items, opts) end
     function host.browse(dir) return take("browse", dir) end
     function host.default_dir() return "/data/editor" end
+    function host.data_dir() return "/data/editor" end
     function host.clock() return { synced = true, hour = 9, min = 5, text = "2026-11-21 09:05" } end
     host.script = script
     return host

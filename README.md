@@ -24,6 +24,10 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
   CRLF
 - Saves are atomic: the file is written beside the old one, then swapped in,
   with an optional backup (`file~`)
+- Unsaved work is copied to the card after 8 s without a key, and offered
+  back at the next start if the editor did not close normally (a flat
+  battery, Exit App from the system menu)
+- Each file keeps its own indentation: tabs, or spaces and how many
 - Files too big to load (over 1 MB, or more than memory allows) open
   read-only, a screen at a time
 - F1 lists every command and its keys. Type to filter the list, then press
@@ -102,7 +106,9 @@ files listed in `files.txt` to `/apps/editor/` on the SD card.
 `make test` runs the host tests (`lua tests/unit/run.lua`; any Lua 5.4).
 Everything but `main.lua` is plain Lua with no device calls, so the tests
 drive the whole editor with synthetic keys, an in-memory filesystem and a
-scripted host.
+scripted host. `make test32` runs them on a Lua built from PicoDeck's sources
+with the device's 32-bit integers and floats, which a desktop Lua does not
+catch (a decimal literal over 2^31 is a float there).
 
 `make e2e` runs the tests in PicoDeck's simulator. It needs a PicoDeck
 checkout with the simulator built (`make simulator` there), at

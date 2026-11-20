@@ -200,3 +200,22 @@ def test_complete_a_word(simulator):
     _ctrl(simulator, "]")
     assert _rows(simulator)[1] == "elephant"
     _quit(simulator)
+
+
+def test_unsaved_work_survives_an_exit_from_the_system_menu(simulator):
+    """After 8 s without keys a copy of unsaved work goes to the data dir; an
+    exit that skips the editor's own quit leaves it, and the next start
+    offers it first."""
+    _open_new_file(simulator)
+    _type(simulator, "precious")
+    time.sleep(9.5)
+    data = _card(simulator, DATA)
+    assert any(p.name.startswith("recover-") for p in data.iterdir())
+    _quit(simulator)                     # the system's exit: no save prompt
+    simulator.launch_app(APP)
+    time.sleep(0.8)
+    rows = _rows(simulator)
+    assert any("Recover Untitled" in r for r in rows), rows
+    _key(simulator, "enter")
+    assert _rows(simulator)[0] == "precious"
+    _quit(simulator)
