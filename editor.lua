@@ -15,7 +15,7 @@ local fileio = require("fileio")
 local Editor = {}
 Editor.__index = Editor
 
-Editor.EDIT_LIMIT = 384 * 1024   -- larger files open read-only in the pager
+Editor.EDIT_LIMIT = 1024 * 1024  -- larger files open read-only in the pager
 Editor.VERSION = "2.0.0"
 
 local DEFAULTS = {
@@ -1670,7 +1670,7 @@ function Editor:open_path(path)
     end
     local size = fs.size(path) or 0
     local free = self.host.mem_free and self.host.mem_free()
-    local big = size > Editor.EDIT_LIMIT or (free and size * 6 > free)
+    local big = size > Editor.EDIT_LIMIT or (free and size * 3 > free)
     local progress = self.host.progress and function(done, total)
         self.host.progress((big and "Indexing " or "Loading ") .. fileio.basename(path), done, total)
     end

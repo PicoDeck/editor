@@ -22,7 +22,7 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
   CRLF
 - Saves are atomic: the file is written beside the old one, then swapped in,
   with an optional backup (`file~`)
-- Files too big to load (over 384 KB, or more than memory allows) open
+- Files too big to load (over 1 MB, or more than memory allows) open
   read-only, a screen at a time
 - F1 lists every command and its keys. Type to filter the list, then press
   Enter to run the selected command.
