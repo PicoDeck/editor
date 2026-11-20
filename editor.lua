@@ -1048,34 +1048,63 @@ bind("redo", "C-y", "C-S-z", "A-e")
 
 -- Find needle in line from byte init. Returns s, e (inclusive) or nil, and
 -- an error for a bad pattern.
+local find, is_word_byte = string.find, tu.is_word_byte
+
+local function ok_word(word, line, s, e)
+    if not word then return true end
+    return not is_word_byte(line:byte(s - 1)) and not is_word_byte(line:byte(e + 1))
+end
+
 function Editor:find_in(line, needle, init, back)
     local opts = self.search
     local hay, pat = line, needle
     local plain = not opts.pattern
-    if plain and not opts.case then hay, pat = line:lower(), needle:lower() end
-    local function ok_word(s, e)
-        if not opts.word then return true end
-        return not tu.is_word_byte(line:byte(s - 1)) and not tu.is_word_byte(line:byte(e + 1))
+    local word = opts.word
+    if plain and not opts.case then
+        -- a line with no letter of the needle in either case cannot match
+        hay = line:lower()
+        if self.lower_src ~= needle then self.lower_src, self.lower_pat = needle, needle:lower() end
+        pat = self.lower_pat
     end
+    if plain then
+        if not back then
+            local i = init
+            while true do
+                local s, e = find(hay, pat, i, true)
+                if not s then return nil end
+                if e >= s and ok_word(word, line, s, e) then return s, e end
+                i = s + 1
+            end
+        end
+        local best_s, best_e
+        local i = 1
+        while i < init do
+            local s, e = find(hay, pat, i, true)
+            if not s or s >= init then break end
+            if ok_word(word, line, s, e) then best_s, best_e = s, e end
+            i = s + 1
+        end
+        return best_s, best_e
+    end
+    -- a Lua pattern: may be invalid, may match empty
     if not back then
         local i = init
         while i <= #hay + 1 do
-            local okp, s, e = pcall(string.find, hay, pat, i, plain)
+            local okp, s, e = pcall(find, hay, pat, i)
             if not okp then return nil, nil, "bad pattern" end
             if not s then return nil end
-            if e >= s and ok_word(s, e) then return s, e end
+            if e >= s and ok_word(word, line, s, e) then return s, e end
             i = s + 1
         end
         return nil
     end
-    -- backwards: the last match that starts before init
     local best_s, best_e
     local i = 1
     while i < init do
-        local okp, s, e = pcall(string.find, hay, pat, i, plain)
+        local okp, s, e = pcall(find, hay, pat, i)
         if not okp then return nil, nil, "bad pattern" end
         if not s or s >= init then break end
-        if e >= s and ok_word(s, e) then best_s, best_e = s, e end
+        if e >= s and ok_word(word, line, s, e) then best_s, best_e = s, e end
         i = s + 1
     end
     return best_s, best_e
@@ -1303,32 +1332,49 @@ bind("goto", "C-l", "C-_", "A-g")
 
 local OPEN, CLOSE = { ["("] = ")", ["["] = "]", ["{"] = "}" }, { [")"] = "(", ["]"] = "[", ["}"] = "{" }
 
--- Position of the bracket matching the one at (y, x), or nil.
-function Editor:match_bracket(y, x)
+-- Position of the bracket matching the one at (y, x), or nil. Looks at
+-- most `limit` lines away (default 5000).
+local BRACKET_CLASS = { ["("] = "[%(%)]", [")"] = "[%(%)]", ["["] = "[%[%]]",
+    ["]"] = "[%[%]]", ["{"] = "[{}]", ["}"] = "[{}]" }
+function Editor:match_bracket(y, x, limit)
     local buf = self.doc.buf
     local line = buf:line(y)
     local c = line:sub(x, x)
-    local dir, want
-    if OPEN[c] then dir, want = 1, OPEN[c]
-    elseif CLOSE[c] then dir, want = -1, CLOSE[c]
+    local dir
+    if OPEN[c] then dir = 1
+    elseif CLOSE[c] then dir = -1
     else return nil end
+    local cb = c:byte()
+    local cls = BRACKET_CLASS[c]
     local depth = 0
-    local limit = 3000
+    limit = limit or 5000
     local n = buf:count()
-    while y >= 1 and y <= n and limit > 0 do
+    local y0 = y
+    while y >= 1 and y <= n and math.abs(y - y0) <= limit do
         line = buf:line(y)
-        local i = x
-        while i >= 1 and i <= #line do
-            local ch = line:sub(i, i)
-            if ch == c then depth = depth + 1
-            elseif ch == want then
-                depth = depth - 1
-                if depth == 0 then return y, i end
+        if dir > 0 then
+            local i = x
+            while true do
+                i = line:find(cls, i)
+                if not i then break end
+                if line:byte(i) == cb then depth = depth + 1
+                else
+                    depth = depth - 1
+                    if depth == 0 then return y, i end
+                end
+                i = i + 1
             end
-            i = i + dir
+        elseif line:find(cls) then
+            for i = x, 1, -1 do
+                local b = line:byte(i)
+                if b == cb then depth = depth + 1
+                elseif b and line:sub(i, i):find(cls) then
+                    depth = depth - 1
+                    if depth == 0 then return y, i end
+                end
+            end
         end
         y = y + dir
-        limit = limit - 1
         if dir > 0 then x = 1 else x = #buf:line(y) end
     end
     return nil

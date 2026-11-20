@@ -184,6 +184,20 @@ end
 
 function M.get(key) return LANGS[key] or LANGS.text end
 
+-- The characters that can start a token in the generic tokenizer: words,
+-- numbers, quotes, comment and long-string openers, variables.
+local function esc(c) return (c:gsub("%W", "%%%0")) end
+for _, lang in pairs(LANGS) do
+    local set = { "%w_%." }
+    if lang.strings then for q in pairs(lang.strings) do set[#set + 1] = esc(q) end end
+    if lang.line_comment then set[#set + 1] = esc(lang.line_comment:sub(1, 1)) end
+    if lang.alt_comment then set[#set + 1] = esc(lang.alt_comment) end
+    if lang.block then set[#set + 1] = esc(lang.block[1]:sub(1, 1)) end
+    if lang.long_brackets then set[#set + 1] = "%[" end
+    if lang.vars then set[#set + 1] = "%$" end
+    lang.start_pat = "[" .. table.concat(set) .. "]"
+end
+
 -- ── Tokenizer ────────────────────────────────────────────────────────────────
 -- highlight(lang, line, state, spans) appends {s, e, role} byte spans to
 -- spans (when given) and returns the state at the end of the line.
@@ -291,7 +305,12 @@ local function generic(lang, line, state, spans)
         end
     end
 
+    local start_pat = lang.start_pat
     while i <= len do
+        -- jump to the next character that can start a token
+        local nx = find(line, start_pat, i)
+        if not nx then break end
+        i = nx
         local b = byte(line, i)
         local c = sub(line, i, i)
         -- comments

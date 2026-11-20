@@ -563,6 +563,34 @@ test("scrolls down to keep the cursor visible", function()
     ok(ed.doc.cy > 50)
 end)
 
+test("view: whitespace display", function()
+    local ed = make("a\t b  \n")
+    ed.settings.whitespace = true
+    ed.doc.cy = 1
+    eq(View.text(ed)[1], "a>   b..")
+end)
+
+test("view: selection and syntax colours land on the right text", function()
+    local ed = make("local hello\n")
+    ed.doc.path = "/t/a.lua"; ed.doc.lang = syntax.get("lua"); ed.doc.lang_key = "lua"
+    ed.settings.hl_line = false
+    ed.doc.my, ed.doc.mx, ed.doc.cy, ed.doc.cx = 1, 8, 1, 11
+    local row = View.render(ed)[1]
+    local kw = View.fg_code(View.theme.kw)
+    local sel = View.bg_code(View.theme.sel_bg)
+    ok(row:find(kw .. View.bg_code(View.theme.bg) .. "local", 1, true), row)
+    ok(row:find(sel .. "ell", 1, true), row)
+    eq(View.strip(row), "local hello")
+end)
+
+test("view: a selected line end shows one cell", function()
+    local ed = make("ab\ncd\n")
+    ed.settings.hl_line = false
+    ed.doc.my, ed.doc.mx, ed.doc.cy, ed.doc.cx = 1, 1, 2, 1
+    local t = View.text(ed)
+    eq(View.strip(View.render(ed)[1]), "ab ")
+end)
+
 test("syntax: lua tokens and block comment state", function()
     local lang = syntax.get("lua")
     local spans = {}

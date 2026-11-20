@@ -66,12 +66,20 @@ local function apply_font()
     end
 end
 
-local function put_rows(rows)
-    term:clear()
+-- Write rows to the terminal: all of them (after term:clear), or with
+-- `changed` only those that differ from what it holds.
+local ERASE = "\27[2K"
+local function put_rows(rows, changed)
+    if not changed then term:clear() end
     for r = 1, #rows do
-        if rows[r] ~= "" then
+        if not changed then
+            if rows[r] ~= "" then
+                term:setCursor(0, r - 1)
+                term:write(rows[r])
+            end
+        elseif changed[r] then
             term:setCursor(0, r - 1)
-            term:write(rows[r])
+            term:write(ERASE .. rows[r])
         end
     end
 end
@@ -89,14 +97,36 @@ local function draw_header(title)
     ui.drawHeader(title)
 end
 
+-- What the document view shows: when it has not changed (an idle redraw
+-- for the cursor blink and the clock), the terminal already holds it.
+local last_sig, term_dirty = nil, true
+local last_cx, last_cy = nil, nil
+local function b(v) return v and 1 or 0 end
+local function doc_sig()
+    local d = ed.doc
+    local s = ed.search
+    local st = ed.settings
+    return table.concat({ tostring(d), d.buf.version or 0, d.cy, d.cx, d.my or 0,
+        d.mx or 0, d.top_y, d.top_seg, d.left, b(s.active), s.text or "",
+        b(s.case), b(s.pattern), b(s.word), b(st.wrap), b(st.line_numbers),
+        st.tab_width, b(st.syntax), b(st.whitespace), b(st.hl_line), d.lang_key,
+        st.font }, ",")
+end
+
 local function draw_doc(show_cursor)
     apply_font()
     local d = ed.doc
-    local rows, cx, cy = View.render(ed)
-    local _, _, _, sb = ed:geometry()
-    term:setScrollbar(sb > 0)
-    if sb > 0 then term:setScrollInfo(d.buf:count(), d.top_y - 1) end
-    put_rows(rows)
+    local sig = doc_sig()
+    if sig ~= last_sig or term_dirty then
+        local rows, changed
+        rows, last_cx, last_cy, changed = View.render(ed)
+        local _, _, _, sb = ed:geometry()
+        term:setScrollbar(sb > 0)
+        if sb > 0 then term:setScrollInfo(d.buf:count(), d.top_y - 1) end
+        put_rows(rows, not term_dirty and changed or nil)
+        last_sig, term_dirty = sig, false
+    end
+    local cx, cy = last_cx, last_cy
     if show_cursor and cy then
         term:setCursorVisible(true)
         term:setCursor(cx, cy)
@@ -148,11 +178,38 @@ local function draw_status()
     end
 end
 
+-- Frame timing, while /data/<app id>/timing.on exists: the frames that
+-- handled keys are summed and logged once the keys stop for 2 s.
+local TIMING = fs.exists(fs.appPath("timing.on"))
+local t_keys = 0
+local tstat = { n = 0, keys = 0, doc = 0, rest = 0, max = 0, last_key = 0 }
+
 local function draw_editor()
+    local t0 = TIMING and sys.getTimeUs()
     draw_header()
     draw_doc(true)
+    local t1 = TIMING and sys.getTimeUs()
     draw_status()
     disp.flush()
+    if TIMING then
+        local t2 = sys.getTimeUs()
+        if t_keys > 0 then
+            local total = t_keys + t2 - t0
+            tstat.n = tstat.n + 1
+            tstat.keys = tstat.keys + t_keys
+            tstat.doc = tstat.doc + (t1 - t0)
+            tstat.rest = tstat.rest + (t2 - t1)
+            if total > tstat.max then tstat.max = total end
+            tstat.last_key = now()
+        elseif tstat.n > 0 and now() - tstat.last_key > 2000 then
+            local m = sys.getMemInfo()
+            sys.log(string.format("TIMING %d key frames: keys %d us, doc %d us, rest %d us avg; worst %d us; free %d KB",
+                tstat.n, tstat.keys // tstat.n, tstat.doc // tstat.n, tstat.rest // tstat.n,
+                tstat.max, (m.psram_free or 0) // 1024))
+            tstat = { n = 0, keys = 0, doc = 0, rest = 0, max = 0, last_key = 0 }
+        end
+        t_keys = 0
+    end
 end
 
 -- ── Keys ─────────────────────────────────────────────────────────────────────
@@ -569,6 +626,7 @@ local function pick(title, items, opts)
             end
         end
         put_rows(rows)
+        term_dirty = true
         term:setCursorVisible(false)
         term:render()
         disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
@@ -763,6 +821,9 @@ local function run_key(name, ch)
 end
 
 local function main()
+    -- the lines of a file are long-lived and every keystroke's garbage is
+    -- young: generational collection halves the worst frame on the device
+    collectgarbage("generational")
     ed = Editor.new(host)
     ed.rows, ed.cols = ROWS, COLS
     ed:load_state(read_file(STATE_PATH))
@@ -788,10 +849,12 @@ local function main()
     draw_editor()
     while not ed.quit do
         local keys = read_keys()
+        local tk = TIMING and #keys > 0 and sys.getTimeUs()
         for _, k in ipairs(keys) do
             run_key(k[1], k[2])
             if ed.quit then break end
         end
+        if tk then t_keys = t_keys + sys.getTimeUs() - tk end
         if pending then
             local p = pending
             pending = nil
