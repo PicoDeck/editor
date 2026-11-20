@@ -23,6 +23,8 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - Word completion from the file's own words, bookmarks, and keyboard
   macros (record, then replay as one undoable step)
 - Word wrap, line numbers, whitespace display and a current-line highlight
+- Optional: hard wrap while typing (Alt+L, at the justify width),
+  auto-closing brackets and quotes, and a view-only mode per file
 - Tabs and UTF-8 shown properly and saved back unchanged; CRLF files stay
   CRLF
 - Saves are atomic: the file is written beside the old one, then swapped in,

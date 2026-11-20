@@ -22,11 +22,12 @@ local DEFAULTS = {
     wrap = false, line_numbers = false, tab_width = 4, expand_tabs = false,
     auto_indent = true, syntax = true, whitespace = false, hl_line = true,
     font = 0, fill_col = 72, backup = false, scroll_margin = 0,
+    hard_wrap = false, auto_pair = false,
 }
 Editor.DEFAULTS = DEFAULTS
 local BOOL_SETTINGS = { wrap = true, line_numbers = true, expand_tabs = true,
     auto_indent = true, syntax = true, whitespace = true, hl_line = true,
-    backup = true }
+    backup = true, hard_wrap = true, auto_pair = true }
 
 local HUGE = math.maxinteger
 
@@ -420,6 +421,10 @@ function Editor:can_edit()
         self:error("Read-only: this file is too big to edit")
         return false
     end
+    if d.view_only then
+        self:error("View only: turn it off in F1 to edit")
+        return false
+    end
     return true
 end
 
@@ -698,6 +703,10 @@ end)
 
 -- ── Typing ──
 
+local PAIRS = { ["("] = ")", ["["] = "]", ["{"] = "}", ['"'] = '"', ["'"] = "'", ["`"] = "`" }
+local CLOSERS = { [")"] = true, ["]"] = true, ["}"] = true, ['"'] = true, ["'"] = true, ["`"] = true }
+local QUOTES = { ['"'] = true, ["'"] = true, ["`"] = true }
+
 function Editor:type_char(ch)
     if not self:can_edit() then return end
     local d = self.doc
@@ -727,8 +736,46 @@ function Editor:type_char(ch)
             d.cx = #new + 1
         end
     end
-    self:insert_at_cursor(ch)
+    local pairs_on = self.settings.auto_pair and not sel and not self.overwrite
+    local after = buf:line(d.cy):sub(d.cx, d.cx)
+    if pairs_on and CLOSERS[ch] and after == ch then
+        -- typing the closer that is already there steps over it
+        d.cx = d.cx + 1
+    elseif pairs_on and PAIRS[ch] and (after == "" or after:match("[%s%)%]},;]")) and
+           not (QUOTES[ch] and tu.is_word_byte(buf:line(d.cy):byte(d.cx - 1))) then
+        self:insert_at_cursor(ch .. PAIRS[ch])
+        d.cx = d.cx - 1
+    else
+        self:insert_at_cursor(ch)
+    end
+    if self.settings.hard_wrap and ch ~= " " then self:hard_wrap() end
     buf:finish(d.cy, d.cx)
+end
+
+-- Break the cursor's line at the last space before the justify width once
+-- the cursor is past it (typing with hard wrap on). Inside a change.
+function Editor:hard_wrap()
+    local d = self.doc
+    local buf = d.buf
+    local tabw = self.settings.tab_width
+    local fill = self.settings.fill_col
+    local line = buf:line(d.cy)
+    if tu.col_of(line, d.cx, tabw) <= fill then return end
+    local ind = tu.indent_of(line)
+    local lim = math.min(tu.x_of_col(line, fill, tabw), d.cx - 1)
+    local b
+    for i = lim, #ind + 2, -1 do
+        if line:byte(i) == 32 then b = i; break end
+    end
+    if not b then return end
+    local s, e = b, b
+    while s > #ind + 1 and line:byte(s - 1) == 32 do s = s - 1 end
+    while line:byte(e + 1) == 32 do e = e + 1 end
+    local keep = d.cx - (e + 1)       -- bytes from the break to the cursor
+    buf:delete(d.cy, s, d.cy, e + 1)
+    buf:insert(d.cy, s, "\n" .. ind)
+    d.cy = d.cy + 1
+    d.cx = #ind + 1 + keep
 end
 
 -- Insert text typed or pasted as one change.
@@ -855,7 +902,12 @@ cmd("backspace", "Delete back", function(ed)
         else
             px = tu.prev_pos(line, d.cx)
         end
-        buf:delete(d.cy, px, d.cy, d.cx)
+        local nx = d.cx
+        local pc = line:sub(px, d.cx - 1)
+        if ed.settings.auto_pair and PAIRS[pc] and line:sub(d.cx, d.cx) == PAIRS[pc] then
+            nx = d.cx + 1   -- an empty pair goes together
+        end
+        buf:delete(d.cy, px, d.cy, nx)
         d.cx = px
     elseif d.cy > 1 then
         local plen = #buf:line(d.cy - 1)
@@ -2369,6 +2421,14 @@ toggle("toggle_syntax", "Syntax colours", "syntax")
 toggle("toggle_whitespace", "Show whitespace", "whitespace")
 toggle("toggle_hl_line", "Highlight current line", "hl_line")
 toggle("toggle_backup", "Keep backup (file~) on save", "backup")
+toggle("toggle_hard_wrap", "Hard wrap while typing (at justify width)", "hard_wrap")
+toggle("toggle_auto_pair", "Auto-close brackets and quotes", "auto_pair")
+cmd("view_only", "View only (no edits) for this file", function(ed)
+    local d = ed.doc
+    d.view_only = not d.view_only
+    ed:message(d.view_only and "View only: edits are off" or "Edits are on")
+end, { ro = true })
+bind("toggle_hard_wrap", "A-l")
 bind("toggle_wrap", "f2")
 bind("toggle_numbers", "f3")
 bind("toggle_whitespace", "A-S-w")
@@ -2481,8 +2541,8 @@ local SECTIONS = {
         "prev_bookmark", "check" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
-        "tab_width", "toggle_spaces", "toggle_autoindent", "fill_col",
-        "line_endings", "toggle_backup" } },
+        "tab_width", "toggle_spaces", "toggle_autoindent", "toggle_auto_pair",
+        "fill_col", "toggle_hard_wrap", "line_endings", "toggle_backup", "view_only" } },
     { "Move", { "word_left", "word_right", "home", "end", "page_up",
         "page_down", "top", "bottom" } },
 }

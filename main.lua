@@ -172,7 +172,7 @@ local function draw_status()
     if ed.recording then parts[#parts + 1] = "REC" end
     if d.my and d.sticky then parts[#parts + 1] = "MARK" end
     if ed.overwrite then parts[#parts + 1] = "OVR" end
-    if d.readonly then parts[#parts + 1] = "RO" end
+    if d.readonly or d.view_only then parts[#parts + 1] = "RO" end
     local left = table.concat(parts, " ")
     disp.drawText(6, TY, fit(left, room), C_ACCENT, C_BAR)
     local hint = "F1 help"
