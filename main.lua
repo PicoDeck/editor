@@ -10,6 +10,17 @@ local fs    = pc.fs
 local sys   = pc.sys
 local ui    = pc.ui
 
+-- Compiling the modules takes over a second on the device: show the app's
+-- frame first, so the launch answers at once.
+do
+    disp.clear(disp.BLACK)
+    ui.drawHeader("Text Editor")
+    disp.fillRect(0, 302, 320, 18, disp.rgb(20, 20, 60))
+    disp.fillRect(0, 302, 320, 1, disp.rgb(60, 60, 100))
+    disp.drawText(6, 307, "Loading...", disp.rgb(150, 150, 165), disp.rgb(20, 20, 60))
+    disp.flush()
+end
+
 local Editor = require("editor")
 local View   = require("view")
 local fileio = require("fileio")
