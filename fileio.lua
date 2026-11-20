@@ -32,12 +32,15 @@ local function split(text)
     return lines, trailing
 end
 
--- CRLF when the first line ending is CRLF: then the \r of every line that has
--- one is dropped (and written back on save).
-local function strip_cr(lines)
+-- CRLF when the first line ending is CRLF: then the \r of every line ending
+-- is dropped (and written back on save). A last line with no newline after
+-- it keeps its \r: that one ends no line.
+local function strip_cr(lines, trailing)
+    local n = #lines
+    local ended = trailing and n or n - 1   -- lines followed by a newline
     local first = lines[1]
-    if not first or first:sub(-1) ~= "\r" then return false end
-    for i = 1, #lines do
+    if ended < 1 or not first or first:byte(-1) ~= 13 then return false end
+    for i = 1, ended do
         local l = lines[i]
         if l:byte(-1) == 13 then lines[i] = l:sub(1, -2) end
     end
@@ -84,11 +87,13 @@ function M.load(path, progress)
         n = n + 1
         lines[n] = pending
         trailing = false
+    elseif n == 0 then
+        trailing = nil    -- an empty file: a newline once it has text
     else
-        trailing = true   -- an empty file gets one once it has text
+        trailing = true
     end
     if n == 0 then lines[1] = "" end
-    local crlf = strip_cr(lines)
+    local crlf = strip_cr(lines, trailing)
     return { lines = lines, crlf = crlf, trailing_nl = trailing }
 end
 
@@ -115,13 +120,16 @@ function M.save(path, lines, opts)
     local sep = opts.crlf and "\r\n" or "\n"
     local n = #lines
     local empty = n == 1 and lines[1] == ""
+    -- trailing_nl nil: a final newline unless there is no text at all
+    local trailing = opts.trailing_nl
+    if trailing == nil then trailing = not empty end
     local total = 0
     local ok = true
     local i = 1
     while i <= n do
         local j = math.min(n, i + 63)
         local data = table.concat(lines, sep, i, j)
-        if j < n or (opts.trailing_nl and not empty) then data = data .. sep end
+        if j < n or trailing then data = data .. sep end
         local wrote = fs.write(f, data)
         if wrote ~= #data then ok = false; break end
         total = total + #data
@@ -192,6 +200,7 @@ function M.open_pager(path, progress)
     local count = 0
     local offset = 0
     local crlf = nil
+    local last_byte = nil
     while true do
         local chunk = fs.read(f, CHUNK)
         if not chunk or #chunk == 0 then break end
@@ -205,6 +214,7 @@ function M.open_pager(path, progress)
             start = nl + 1
         end
         offset = offset + #chunk
+        last_byte = chunk:byte(-1)
         if progress then progress(offset, total) end
         M.yield()
     end
@@ -214,7 +224,8 @@ function M.open_pager(path, progress)
     p.index = index
     p.size = offset
     -- a last line without a newline counts; a trailing newline does not add one
-    p.n = count + 1
+    p.n = (last_byte == nil or last_byte ~= 10) and count + 1 or count
+    if p.n < 1 then p.n = 1 end
     p.crlf = crlf or false
     p.win_first = 0
     p.win = {}
@@ -240,6 +251,7 @@ function Pager:load_window(y)
     local first = (k - 1) * STRIDE + 1
     local f = fs.open(self.path, "r")
     local win = {}
+    self.win_end = false
     if f then
         fs.seek(f, self.index[k])
         local pending = ""
@@ -247,6 +259,7 @@ function Pager:load_window(y)
             local chunk = fs.read(f, CHUNK)
             if not chunk or #chunk == 0 then
                 if pending ~= "" then win[#win + 1] = pending end
+                self.win_end = true   -- the window reaches the end of the file
                 break
             end
             local start = 1
@@ -274,7 +287,7 @@ end
 function Pager:line(y)
     if y < 1 or y > self.n then return "" end
     local i = y - self.win_first + 1
-    if self.win_first == 0 or i < 1 or i > #self.win then
+    if self.win_first == 0 or i < 1 or (i > #self.win and not self.win_end) then
         self:load_window(y)
         i = y - self.win_first + 1
     end
@@ -286,5 +299,17 @@ function Pager:modified() return false end
 function Pager:can_undo() return false end
 function Pager:can_redo() return false end
 function Pager:seal() end
+function Pager:begin() end
+function Pager:finish() end
+function Pager:mark_saved() end
+function Pager:mark_unsaved() end
+
+function Pager:text(y1, x1, y2, x2)
+    if y1 == y2 then return self:line(y1):sub(x1, x2 - 1) end
+    local out = { self:line(y1):sub(x1) }
+    for y = y1 + 1, y2 - 1 do out[#out + 1] = self:line(y) end
+    out[#out + 1] = self:line(y2):sub(1, x2 - 1)
+    return table.concat(out, "\n")
+end
 
 return M

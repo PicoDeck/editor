@@ -58,6 +58,7 @@ local function shift_marks(self, y, n)
 end
 
 function Buffer:toggle_mark(y)
+    self.marks_v = (self.marks_v or 0) + 1
     for i, m in ipairs(self.marks) do
         if m == y then table.remove(self.marks, i); return false end
     end
@@ -288,8 +289,15 @@ end
 
 -- Redo the last undone group. Returns the cursor position after it, or nil.
 function Buffer:redo()
-    if self.group then self.depth = 1; self:finish() end
     local g = table.remove(self.redo_stack)
+    if g and self.group then
+        -- an open group (a change in progress) would empty the redo stack
+        -- when it closes: closing it is a new change, so nothing is left
+        -- to redo
+        self.depth = 1
+        self:finish()
+        return nil
+    end
     if not g then return nil end
     for k = 1, #g.ops do
         local op = g.ops[k]

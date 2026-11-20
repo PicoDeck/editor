@@ -2,7 +2,7 @@ PICODECK_ROOT ?= $(HOME)/Projects/PicoDeck/picodeck
 export PICODECK_ROOT
 VERSION := $(shell python3 -c 'import json; print(json.load(open("app.json"))["version"])')
 
-.PHONY: test test32 e2e zip clean
+.PHONY: test test32 fuzz e2e zip clean
 
 # Host tests: the editor driven with synthetic keys (any Lua 5.4).
 test:
@@ -18,6 +18,13 @@ build/lua32:
 
 test32: build/lua32
 	build/lua32 tests/unit/run.lua
+
+# Random edit sequences: undo/redo give the texts back, cursors stay in
+# range, cached rows match fresh ones. SEED=first COUNT=how many.
+SEED ?= 1
+COUNT ?= 3
+fuzz:
+	lua tests/unit/fuzz.lua $(SEED) $(COUNT)
 
 
 # Simulator tests: needs PicoDeck's simulator (make simulator in $(PICODECK_ROOT)).

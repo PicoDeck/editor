@@ -473,7 +473,7 @@ test("big files open read-only in the pager", function()
     local ed = make(text, { prompt = { "line 777" } })
     Editor.EDIT_LIMIT = old
     ok(ed.doc.readonly)
-    eq(ed.doc.buf:count(), 1001)
+    eq(ed.doc.buf:count(), 1000)
     eq(ed.doc.buf:line(500), "line 500")
     eq(ed.doc.buf:line(1), "line 1")
     eq(ed.doc.buf:line(1000), "line 1000")
@@ -876,6 +876,132 @@ test("user key bindings", function()
     eq(Editor.KEYMAP["C-z"], nil)
     Editor.KEYMAP["C-q"] = "close"; Editor.KEYMAP["C-z"] = "undo"
     table.remove(Editor.CMDS.quit.keys, 1)
+end)
+
+-- ── Regressions from the review of 2026-11-21 ──
+
+test("review: undo and redo inside a macro play back as recorded", function()
+    local ed = make("x\n")
+    ed:key("end")
+    ed:key("f8"); ed:type("a"); ed:key("C-y"); ed:key("f8")
+    ed:key("C-z")
+    ed:key("f9")
+    ok(ed.doc.cy and ed.doc.cx, "cursor set")
+    ed:key("right")
+    local ed2 = make("x\n")
+    ed2:key("end")
+    ed2:key("f8"); ed2:type("a\nb"); ed2:key("C-z"); ed2:key("f8")
+    lines(buf_lines(ed2), { "xa", "" })
+    ed2:key("f9")
+    lines(buf_lines(ed2), { "xa", "a", "" })
+    ed2:key("C-z")
+    lines(buf_lines(ed2), { "xa", "" })
+end)
+
+test("review: copy, find twice and macros in a read-only file", function()
+    local parts = {}
+    for i = 1, 300 do parts[i] = "row " .. i end
+    local old = Editor.EDIT_LIMIT
+    Editor.EDIT_LIMIT = 100
+    local ed = make(table.concat(parts, "\n") .. "\n", { prompt = { "row 2", "row 3" } })
+    Editor.EDIT_LIMIT = old
+    ok(ed.doc.readonly)
+    eq(ed.doc.buf:count(), 300)
+    ed:key("C-f")
+    ed:key("C-c")
+    eq(ed.clip.text, "row 2")
+    ed:key("C-f")
+    eq(ed.doc.cy, 3)
+    ed:key("f8"); ed:key("down"); ed:key("f8")
+    ed:key("f9")
+    ok(not ed.playing)
+end)
+
+test("review: a ^ pattern matches only at the line start", function()
+    local ed = make("abc\nfoofoo\n", { prompt = { "^.", "X", "^foo" }, ask = { "a" } })
+    ed.search.pattern = true
+    ed:key("C-r")
+    lines(buf_lines(ed), { "Xbc", "Xoofoo" })
+    ed.doc.cy, ed.doc.cx = 2, 1
+    ed.doc.buf:set_line(2, "foofoo")
+    ed:key("C-f")
+    eq(ed.doc.mx, 1)
+    ed:key("C-g")
+    eq(ed.doc.mx, 1)
+end)
+
+test("review: wrap mode, down across a tab at a wrap boundary", function()
+    local ed = make(string.rep("a", 50) .. "\t" .. string.rep("b", 30) .. "\nend\n")
+    ed.settings.wrap = true
+    ed.settings.tab_width = 8
+    ed:key("down")
+    ok(ed.doc.cx > 51, "moved onto the second row")
+    ed:key("down")
+    eq(ed.doc.cy, 2)
+end)
+
+test("review: cutting the last lines keeps their order", function()
+    local ed = make("a\nb\nc\n")
+    ed.doc.cy = 3
+    ed:key("C-k"); ed:key("C-k")
+    lines(buf_lines(ed), { "a" })
+    eq(ed.clip.text, "b\nc\n")
+    ed:key("C-u")
+    lines(buf_lines(ed), { "a", "b", "c" })
+end)
+
+test("review: justify keeps text that looks like a marker", function()
+    local ed = make("The value is\n-5 degrees and\n#3 on the list\n\nsecond para\nhere\n")
+    ed.settings.fill_col = 72
+    ed:key("C-a")
+    ed:key("C-j")
+    lines(buf_lines(ed), { "The value is -5 degrees and #3 on the list", "", "second para here" })
+end)
+
+test("review: revert drops the recovery copy", function()
+    local ed, fs = make("one\n", { ask = { "y" } })
+    fs.dirs["/data/editor"] = true
+    ed:type("X")
+    ed:autosave()
+    eq(#ed:recoveries(), 1)
+    ed:run("revert")
+    eq(#ed:recoveries(), 0)
+end)
+
+test("review: odd files round-trip byte for byte", function()
+    for _, text in ipairs({ "\n", "\r\n", "a\r", "a\r\nb\r", "", "a\n\n" }) do
+        local ed, fs = make(text)
+        ed:type("Z"); ed:key("bksp")
+        ed.doc.buf:mark_unsaved()
+        ed:key("C-s")
+        eq(fs.files["/t/a.txt"], text, string.format("%q", text))
+    end
+end)
+
+test("review: a recovered CRLF file without a final newline stays so", function()
+    local ed, fs = make("a\r\nb")
+    fs.dirs["/data/editor"] = true
+    ed:type("Z")
+    ed:autosave()
+    local ed2 = Editor.new(H.host())
+    local d = ed2:open_recovery(ed:recoveries()[1])
+    ed2:key("C-s")
+    eq(fs.files["/t/a.txt"], "Za\r\nb")
+end)
+
+test("review: opening a file with a recovery copy offers it", function()
+    local ed, fs = make("one\n")
+    fs.dirs["/data/editor"] = true
+    ed:type("X")
+    ed:autosave()
+    local ed2 = Editor.new(H.host({ ask = { "y" } }))
+    ed2:open_path("/t/a.txt")
+    eq(ed2.doc.buf:line(1), "Xone")
+    ok(ed2.doc.buf:modified())
+    local ed3 = Editor.new(H.host({ ask = { "n" } }))
+    ed3:open_path("/t/a.txt")
+    eq(ed3.doc.buf:line(1), "one")
+    eq(#ed3:recoveries(), 0)
 end)
 
 test("goto percent", function()

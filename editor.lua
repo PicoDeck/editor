@@ -75,7 +75,7 @@ local function new_doc(buf, path)
         cy = 1, cx = 1, want = nil,
         my = nil, mx = nil, sticky = false,
         top_y = 1, top_seg = 1, left = 0,
-        crlf = false, trailing_nl = true,
+        crlf = false, trailing_nl = nil,   -- nil: a final newline once there is text
         lang_key = "text", lang = syntax.get("text"),
         syn = { "" }, syn_valid = 1,
         readonly = false,
@@ -610,8 +610,13 @@ function Editor:move_vert(n)
     local target = start + d.want
     if sg < #segs and target >= seg_end then target = seg_end - 1 end
     if target > info.n then target = info.n end
+    local line = d.buf:line(y)
+    local x = tu.x_of_col(line, target, tabw)
+    -- a tab can start on the row above and run onto this one: its byte
+    -- belongs to that row, so take the character after it
+    if tu.col_of(line, x, tabw) < start then x = tu.next_pos(line, x) end
     d.cy = y
-    d.cx = tu.x_of_col(d.buf:line(y), target, tabw)
+    d.cx = x
 end
 
 function Editor:page(dir)
@@ -1022,9 +1027,10 @@ bind("overwrite", "insert")
 
 -- ── Clipboard ──
 
-function Editor:set_clip(text, linewise, append)
+function Editor:set_clip(text, linewise, append, prepend)
     if append and self.clip.linewise and linewise then
-        self.clip.text = self.clip.text .. text
+        if prepend then self.clip.text = text .. self.clip.text
+        else self.clip.text = self.clip.text .. text end
     else
         self.clip = { text = text, linewise = linewise }
     end
@@ -1050,23 +1056,28 @@ cmd("cut", "Cut (line when nothing selected)", function(ed)
     end
     local append = ed.last_cmd == "cut" and ed.cut_version == buf.version and ed.cut_y == d.cy
     local text
+    local at_end = false
     ed:change("edit", function()
         local n = buf:count()
         local line = buf:line(d.cy)
+        text = line .. "\n"
         if d.cy < n then
             buf:delete(d.cy, 1, d.cy + 1, 1)
-            text = line .. "\n"
+            d.cx = 1
         elseif d.cy > 1 then
+            -- the last line: the cursor stays at the end of the text, so
+            -- a paste puts the line back where it was, and cutting on up
+            -- collects the lines in their order
             buf:delete(d.cy - 1, #buf:line(d.cy - 1) + 1, d.cy, #line + 1)
             d.cy = d.cy - 1
-            text = line .. "\n"
+            d.cx = #buf:line(d.cy) + 1
+            at_end = true
         else
             buf:delete(1, 1, 1, #line + 1)
-            text = line .. "\n"
+            d.cx = 1
         end
-        d.cx = 1
     end)
-    ed:set_clip(text, true, append)
+    ed:set_clip(text, true, append, at_end)
     ed.cut_version, ed.cut_y = buf.version, d.cy
     local n = count_lines(ed.clip.text) - 1
     ed:message(n == 1 and "Cut 1 line" or ("Cut " .. n .. " lines"))
@@ -1094,7 +1105,11 @@ cmd("paste", "Paste", function(ed)
     if clip.text == "" then ed:message("Clipboard is empty"); return end
     ed:change("edit", function()
         local had = ed:delete_selection()
-        if clip.linewise and not had then
+        local line = d.buf:line(d.cy)
+        if clip.linewise and not had and d.cy == d.buf:count() and d.cx == #line + 1 and line ~= "" then
+            -- at the very end of the text: the lines go below
+            ed:insert_at_cursor("\n" .. clip.text:gsub("\n$", ""))
+        elseif clip.linewise and not had then
             local col = d.cx
             d.buf:insert(d.cy, 1, clip.text)
             d.cy = d.cy + count_lines(clip.text) - 1
@@ -1156,6 +1171,7 @@ cmd("undo", "Undo", function(ed)
     local d = ed.doc
     if not d.buf:can_undo() then ed:message("Nothing to undo"); return end
     local y, x = d.buf:undo()
+    if not y then ed:message("Nothing to undo"); return end
     ed:clear_mark()
     d.cy, d.cx = y, x
     ed:message("Undone")
@@ -1166,6 +1182,7 @@ cmd("redo", "Redo", function(ed)
     local d = ed.doc
     if not d.buf:can_redo() then ed:message("Nothing to redo"); return end
     local y, x = d.buf:redo()
+    if not y then ed:message("Nothing to redo"); return end
     ed:clear_mark()
     d.cy, d.cx = y, x
     ed:message("Redone")
@@ -1214,21 +1231,25 @@ function Editor:find_in(line, needle, init, back)
         end
         return best_s, best_e
     end
-    -- a Lua pattern: may be invalid, may match empty
+    -- a Lua pattern: may be invalid, may match empty. string.find anchors
+    -- "^" at its start position, so an anchored pattern is tried at 1 only.
+    local anchored = pat:sub(1, 1) == "^"
     if not back then
         local i = init
+        if anchored and i > 1 then return nil end
         while i <= #hay + 1 do
             local okp, s, e = pcall(find, hay, pat, i)
             if not okp then return nil, nil, "bad pattern" end
             if not s then return nil end
             if e >= s and ok_word(word, line, s, e) then return s, e end
+            if anchored then return nil end
             i = s + 1
         end
         return nil
     end
     local best_s, best_e
     local i = 1
-    while i < init do
+    while i < init and not (anchored and i > 1) do
         local okp, s, e = pcall(find, hay, pat, i)
         if not okp then return nil, nil, "bad pattern" end
         if not s or s >= init then break end
@@ -1667,52 +1688,59 @@ cmd("comment", "Comment / uncomment lines", function(ed)
 end)
 bind("comment", "C-/", "A-3", "C-7")
 
--- Reflow the paragraph around the cursor to the fill column.
-cmd("justify", "Justify paragraph", function(ed)
-    if not ed:can_edit() then return end
-    local d = ed.doc
-    local buf = d.buf
-    local width = ed.settings.fill_col
-    local y1, y2
-    local sy1, sy2 = ed:sel_lines()
-    if ed:selection() then y1, y2 = sy1, sy2
-    else
-        if not buf:line(d.cy):match("%S") then ed:message("Not in a paragraph"); return end
-        y1, y2 = d.cy, d.cy
-        while y1 > 1 and buf:line(y1 - 1):match("%S") do y1 = y1 - 1 end
-        while y2 < buf:count() and buf:line(y2 + 1):match("%S") do y2 = y2 + 1 end
+-- Reflow paragraphs to the fill column: the one around the cursor, or each
+-- one in the selection (blank lines stay). A comment marker that starts
+-- every line of a paragraph ("--", "#", "//", ">", ";", " *") is kept on
+-- each new line; a list item ("- ", "* ", "1. ") hangs its later lines
+-- under its text. Anything else at a line start is text, kept as is.
+local MARKERS = { "%-%-+", "#+", "//+", ">+", ";+", "%*" }
+
+local function marker_of(line)
+    local ind = line:match("^[ \t]*")
+    local rest = line:sub(#ind + 1)
+    for _, m in ipairs(MARKERS) do
+        local mk = rest:match("^(" .. m .. ")")
+        if mk then
+            local sp = rest:sub(#mk + 1):match("^[ \t]*")
+            -- "*" only as a C comment's continuation (" * text"), never a bullet
+            if m ~= "%*" or ind ~= "" then return ind .. mk, sp end
+        end
     end
-    local first = buf:line(y1)
-    local prefix = first:match("^[ \t]*[%-%*#>/;]*[%-%*#>/;]?[ \t]*") or ""
-    -- a list bullet: continuation lines hang under the text
-    local bullet = first:match("^([ \t]*[%-%*%+] )") or first:match("^([ \t]*%d+[%.%)] )")
-    local cont
-    if bullet then
+    return nil
+end
+
+local function justify_lines(lines, width)
+    local first = lines[1]
+    local ind = first:match("^[ \t]*")
+    local prefix, cont, strip
+    local mk, sp = marker_of(first)
+    if mk then
+        -- the marker counts only if every line has it
+        for i = 2, #lines do
+            local m2 = marker_of(lines[i])
+            if m2 ~= mk then mk = nil; break end
+        end
+    end
+    local bullet = first:match("^[ \t]*[%-%*%+] ") or first:match("^[ \t]*%d+[%.%)] ")
+    if mk then
+        prefix = mk .. (sp ~= "" and sp or " ")
+        cont = prefix
+        strip = function(l) local m, s2 = marker_of(l); return l:sub(#m + #s2 + 1) end
+    elseif bullet then
         prefix = bullet
         cont = string.rep(" ", #bullet)
-    elseif y2 > y1 then
-        local second = buf:line(y1 + 1)
-        cont = second:match("^[ \t]*[%-%*#>/;]*[ \t]*") or ""
-        if cont:match("[^ \t]") and not prefix:match("[^ \t]") then cont = prefix end
+        strip = function(l, i) if i == 1 then return l:sub(#bullet + 1) end return l:match("^[ \t]*(.*)$") end
     else
-        cont = prefix:gsub("[^ \t]", " ")
-        if prefix:match("[#>/;%-]") then cont = prefix end
+        prefix = ind
+        cont = ind
+        strip = function(l) return l:match("^[ \t]*(.*)$") end
     end
     local words = {}
-    for y = y1, y2 do
-        local line = buf:line(y)
-        local body
-        if y == y1 then body = line:sub(#prefix + 1)
-        else
-            local p = line:match("^[ \t]*[%-%*#>/;]*[ \t]*") or ""
-            if bullet then p = line:match("^[ \t]*") end
-            body = line:sub(#p + 1)
-        end
-        for w in body:gmatch("%S+") do words[#words + 1] = w end
+    for i, l in ipairs(lines) do
+        for w in strip(l, i):gmatch("%S+") do words[#words + 1] = w end
     end
     local out = {}
-    local cur = prefix
-    local has = false
+    local cur, has = prefix, false
     for _, w in ipairs(words) do
         if has and #cur + 1 + #w > width then
             out[#out + 1] = cur
@@ -1725,6 +1753,38 @@ cmd("justify", "Justify paragraph", function(ed)
         end
     end
     out[#out + 1] = cur
+    return out
+end
+Editor.justify_lines = justify_lines
+
+cmd("justify", "Justify paragraph", function(ed)
+    if not ed:can_edit() then return end
+    local d = ed.doc
+    local buf = d.buf
+    local width = ed.settings.fill_col
+    local y1, y2
+    if ed:selection() then
+        y1, y2 = ed:sel_lines()
+    else
+        if not buf:line(d.cy):match("%S") then ed:message("Not in a paragraph"); return end
+        y1, y2 = d.cy, d.cy
+        while y1 > 1 and buf:line(y1 - 1):match("%S") do y1 = y1 - 1 end
+        while y2 < buf:count() and buf:line(y2 + 1):match("%S") do y2 = y2 + 1 end
+    end
+    -- each paragraph on its own; blank lines between them stay
+    local out = {}
+    local para = {}
+    local function flush()
+        if #para > 0 then
+            for _, l in ipairs(justify_lines(para, width)) do out[#out + 1] = l end
+            para = {}
+        end
+    end
+    for y = y1, y2 do
+        local l = buf:line(y)
+        if l:match("%S") then para[#para + 1] = l else flush(); out[#out + 1] = l end
+    end
+    flush()
     local text = table.concat(out, "\n")
     ed:change("edit", function()
         buf:delete(y1, 1, y2, #buf:line(y2) + 1)
@@ -1940,16 +2000,34 @@ cmd("macro_play", "Play macro", function(ed)
     if ed.recording then ed:error("Stop recording first (F8)"); return end
     if not ed.macro or #ed.macro == 0 then ed:message("No macro: F8 records one"); return end
     local d = ed.doc
+    local buf = d.buf
+    -- the keys run as they did when recorded (an undo in them undoes one
+    -- step); then the steps they added become one, so one undo takes the
+    -- whole playback back
+    local stack = buf.undo_stack
+    local base_n = stack and #stack
+    local base = stack and stack[base_n]
+    buf:seal()
     ed.playing = true
-    d.buf:begin("macro", d.cy, d.cx)
     local ok, err = pcall(function()
         for _, k in ipairs(ed.macro) do
             ed:key(k[1], k[2])
             if ed.quit or ed.doc ~= d then break end
         end
     end)
-    d.buf:finish(d.cy, d.cx)
     ed.playing = false
+    if stack and buf.undo_stack == stack and stack[base_n] == base and #stack > base_n + 1 then
+        local merged = { kind = "macro", ops = {}, id = buf.next_id, open = false }
+        buf.next_id = buf.next_id + 1
+        for k = base_n + 1, #stack do
+            local g = stack[k]
+            if k == base_n + 1 then merged.by, merged.bx = g.by, g.bx end
+            merged.ay, merged.ax = g.ay, g.ax
+            for _, op in ipairs(g.ops) do merged.ops[#merged.ops + 1] = op end
+        end
+        for k = #stack, base_n + 1, -1 do stack[k] = nil end
+        stack[base_n + 1] = merged
+    end
     if not ok then error(err, 0) end
 end)
 bind("macro_record", "f8", "A-:", "A-S-;")
@@ -2186,6 +2264,20 @@ function Editor:open_path(path)
     if open then self:switch_to(open); self:message("Switched to " .. self:doc_name(open)); return open end
     local fs = fileio.fs
     if fs.isDir and fs.isDir(path) then self:error("That is a directory: " .. path); return nil end
+    -- unsaved changes to this file from last time: offer them before the
+    -- next copy would replace them
+    if not self.opening_recovery then
+        for _, item in ipairs(self:recoveries()) do
+            if item.path == path then
+                local a = self.host.ask("Unsaved changes to " .. fileio.basename(path) ..
+                    " from last time. Recover them?", { { "y", "Yes" }, { "n", "No, drop them" } })
+                if a == "y" then return self:open_recovery(item) end
+                if a == "n" then fs.delete(item.file) end
+                if a == nil then return nil end
+                break
+            end
+        end
+    end
     self.last_dir = fileio.dir_of(path)
     if not fs.exists(path) then
         local d = new_doc(Buffer.new({ "" }), path)
@@ -2332,7 +2424,7 @@ end
 -- battery ran out, the app was closed from the system menu) is offered on
 -- the start screen.
 
-local RECOVER_HEADER = "#editor-recovery v1 "
+local RECOVER_HEADER = "#editor-recovery v2 "
 Editor.RECOVER_LIMIT = 512 * 1024
 local uid = 0
 
@@ -2378,7 +2470,9 @@ function Editor:autosave()
                     local file = self:recovery_file(d)
                     -- the file was renamed by Save as: its old copy goes
                     if d.recover_file and d.recover_file ~= file then self:drop_recovery(d) end
-                    if file and fileio.write_lines(file, RECOVER_HEADER .. (d.path or "-"), buf.lines) then
+                    local head = RECOVER_HEADER .. (d.crlf and "C" or "L") ..
+                        (d.trailing_nl == nil and "a" or d.trailing_nl and "t" or "n") .. " " .. (d.path or "-")
+                    if file and fileio.write_lines(file, head, buf.lines) then
                         d.recover_file, d.recovered_version = file, buf.version
                         n = n + 1
                     end
@@ -2403,10 +2497,13 @@ function Editor:recoveries()
             local f = fs.open(file, "r")
             local head = f and fs.read(f, 300) or ""
             if f then fs.close(f) end
-            local path = head:match("^" .. RECOVER_HEADER:gsub("%-", "%%-") .. "([^\n]*)\n")
+            local eol, nl, path = head:match("^" .. RECOVER_HEADER:gsub("%-", "%%-") .. "([CL])([atn]) ([^\n]*)\n")
             if path then
                 if path == "-" then path = nil end
-                out[#out + 1] = { file = file, path = path,
+                local trailing = nil
+                if nl == "t" then trailing = true elseif nl == "n" then trailing = false end
+                out[#out + 1] = { file = file, path = path, crlf = eol == "C",
+                                  trailing_nl = trailing,
                                   name = path and fileio.basename(path) or "Untitled" }
             end
         end
@@ -2421,6 +2518,7 @@ function Editor:open_recovery(item)
     table.remove(r.lines, 1)
     if #r.lines == 0 then r.lines[1] = "" end
     local d = new_doc(Buffer.new(r.lines), item.path)
+    d.crlf, d.trailing_nl = item.crlf or false, item.trailing_nl
     d.buf:mark_unsaved()
     d.recover_file = item.file
     d.recover_key = item.path
@@ -2482,6 +2580,7 @@ cmd("revert", "Reload from disk", function(ed)
         if a ~= "y" then return end
     end
     local cy, cx = d.cy, d.cx
+    ed:drop_recovery(d)       -- the changes are dropped: so is their copy
     local i = ed:doc_index(d)
     table.remove(ed.docs, i)
     ed.doc = ed.docs[1]

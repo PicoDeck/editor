@@ -107,7 +107,7 @@ local function doc_sig()
     local d = ed.doc
     local s = ed.search
     local st = ed.settings
-    return table.concat({ tostring(d), d.buf.version or 0, d.cy, d.cx, d.my or 0,
+    return table.concat({ tostring(d), d.buf.version or 0, d.buf.marks_v or 0, d.cy, d.cx, d.my or 0,
         d.mx or 0, d.top_y, d.top_seg, d.left, b(s.active), s.text or "",
         b(s.case), b(s.pattern), b(s.word), b(st.wrap), b(st.line_numbers),
         st.tab_width, b(st.syntax), b(st.whitespace), b(st.hl_line), d.lang_key,
@@ -739,7 +739,7 @@ local function progress(label, done, total)
     if t - last_progress < 150 then return end
     last_progress = t
     bar()
-    local pct = total > 0 and (done * 100) // total or 0
+    local pct = total > 0 and math.floor(done / total * 100) or 0
     disp.drawText(6, TY, string.format("%s  %d%%", label, pct), C_TEXT, C_BAR)
     disp.fillRect(220, FOOT_Y + 6, 94, 6, C_FIELD)
     disp.fillRect(220, FOOT_Y + 6, (94 * pct) // 100, 6, C_ACCENT)
