@@ -280,3 +280,26 @@ def test_a_macro_replays_what_was_typed_into_a_prompt(simulator):
     _ctrl(simulator, "z")                  # one undo takes the playback back
     assert _rows(simulator)[0] == "aZ ab"
     _quit(simulator)
+
+
+def test_opened_with_a_file_goes_straight_to_it_and_saves_to_it(simulator):
+    # as the File Manager opens it (sys.open): APP_FILE names the file
+    path = _card(simulator, "data/notes/todo.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("milk\neggs\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/notes/todo.txt")
+    time.sleep(0.8)
+    assert _rows(simulator)[:2] == ["milk", "eggs"]   # no start screen, no browser
+    _type(simulator, "tea ")
+    _ctrl(simulator, "s")
+    time.sleep(0.3)
+    assert path.read_text() == "tea milk\neggs\n"
+    _quit(simulator)
+
+
+def test_the_manifest_opens_text_files():
+    import json
+    from conftest import REPO
+    opens = json.loads((REPO / "app.json").read_text())["opens"]
+    assert {"txt", "md", "json", "csv", "log", "ini", "cfg", "lua"} <= set(opens)

@@ -11,5 +11,6 @@
         "sysconfig"
     ],
     "category": "tools",
+    "opens": ["txt", "md", "json", "csv", "log", "ini", "cfg", "lua"],
     "min_firmware": "0.7.0"
 }

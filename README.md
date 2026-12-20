@@ -35,6 +35,10 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - Each file keeps its own indentation: tabs, or spaces and how many
 - Files too big to load (over 1 MB, or more than memory allows) open
   read-only, a screen at a time
+- Opens text files from the File Manager (or any app that calls
+  `picocalc.sys.open`): .txt, .md, .json, .csv, .log, .ini, .cfg and .lua.
+  A .lua file runs by default; pick the editor from "Open with..." (F3).
+  Quitting goes back to the app that opened it.
 - F1 lists every command and its keys. Type to filter the list, then press
   Enter to run the selected command.
 

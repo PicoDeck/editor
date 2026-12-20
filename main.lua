@@ -1040,7 +1040,14 @@ local function main()
         sys.exit()
     end)
 
-    start_screen()
+    if APP_FILE then
+        -- opened with a file (the File Manager, sys.open): straight to it.
+        -- The empty document gives a recovery question a header to draw.
+        ed:new_file()
+        ed:open_path(APP_FILE)
+    else
+        start_screen()
+    end
     if not ed.doc then ed:new_file() end
 
     local last_draw = now()
