@@ -97,6 +97,15 @@ local function put_rows(rows, changed)
     end
 end
 
+-- Show the terminal. With a scrollbar its last column is the bar's, which is
+-- thinner than the column: the renderer leaves the rest as it was.
+local SB_X = 320 - 6
+local function render_term(sb)
+    if sb then disp.fillRect(SB_X, TOP, 6, ROWS * 12, disp.BLACK) end
+    term:render()
+    disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+end
+
 local function draw_header(title)
     if not title then
         local d = ed.doc
@@ -118,6 +127,7 @@ end
 -- for the cursor blink and the clock), the terminal already holds it.
 local last_sig, term_dirty = nil, true
 local last_cx, last_cy = nil, nil
+local last_sb = false
 local function b(v) return v and 1 or 0 end
 local function doc_sig()
     local d = ed.doc
@@ -138,8 +148,9 @@ local function draw_doc(show_cursor)
         local rows, changed
         rows, last_cx, last_cy, changed = View.render(ed)
         local _, _, _, sb = ed:geometry()
-        term:setScrollbar(sb > 0)
-        if sb > 0 then term:setScrollInfo(d.buf:count(), d.top_y - 1) end
+        last_sb = sb > 0
+        term:setScrollbar(last_sb)
+        if last_sb then term:setScrollInfo(d.buf:count(), d.top_y - 1) end
         put_rows(rows, not term_dirty and changed or nil)
         last_sig, term_dirty = sig, false
     end
@@ -150,8 +161,7 @@ local function draw_doc(show_cursor)
     else
         term:setCursorVisible(false)
     end
-    term:render()
-    disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+    render_term(last_sb)
 end
 
 local function bar()
@@ -708,8 +718,7 @@ local function draw_rows(rows, total, top, shown)
     put_rows(rows)
     term_dirty = true
     term:setCursorVisible(false)
-    term:render()
-    disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+    render_term(sb)
 end
 
 local function pick(title, items, opts)
