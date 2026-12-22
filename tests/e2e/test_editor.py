@@ -1,8 +1,11 @@
 """Text Editor in the PicoDeck simulator. Moved from PicoDeck's tests/e2e
 (test_idle_apps.py, test_terminal.py) when the app got this repo.
 
-It starts in its browser (browser.lua); Esc there opens a new, empty file."""
+It starts in its browser (browser.lua) when there are no recent files; Esc there
+goes to the start screen."""
 import time
+
+import pytest
 
 from conftest import APP, stage
 
@@ -645,3 +648,58 @@ def test_the_system_menu_saves_from_the_start_screen(simulator):
     assert _card(simulator, "data/t/a.lua").read_text() == "xone\n"
     assert _rows(simulator)[0] == "xone"      # the file, not a screen in the way
     _quit(simulator)
+
+
+# ── The first screen, shown while the editor loads ───────────────────────────
+
+# Holds the loading, with the recent files on the screen, for two seconds.
+SLOW_LOAD = """do local real = require
+function require(name)
+    if name == "buffer" and not SLOWED then SLOWED = true; picocalc.sys.sleep(2000) end
+    return real(name)
+end end
+"""
+
+
+def _launch_slowly(sim, font=0):
+    _write(sim, "data/t/a.lua", "aaa\n")
+    _write(sim, "data/t/b.lua", "bbb\n")
+    _write(sim, DATA + "/state.txt",
+           f"set font {font}\nrecent 1 1 /data/t/a.lua\nrecent 1 1 /data/t/b.lua\n")
+    stage(sim, prepend=SLOW_LOAD)
+    sim.launch_app(APP)
+    time.sleep(1.0)
+
+
+@pytest.mark.parametrize("font", [0, 1])
+def test_the_list_shown_while_loading_is_the_real_one(simulator, font):
+    _launch_slowly(simulator, font)
+    # all but the header's clock and the bar, which says "Loading..." at first
+    def parts():
+        shot = simulator.screenshot_pil().convert("RGB")
+        return shot.crop((0, 0, 200, 21)), shot.crop((0, 21, 320, 302))
+    early = parts()
+    assert len(set(early[1].getdata())) > 3             # a list, not a blank
+    time.sleep(2.2)
+    late = parts()
+    assert early[0].tobytes() == late[0].tobytes(), "the title"
+    assert early[1].tobytes() == late[1].tobytes(), "the list"
+    _key(simulator, "enter")
+    assert _rows(simulator)[0] == "aaa"
+    _quit(simulator)
+
+
+def test_keys_pressed_while_loading_count(simulator):
+    _launch_slowly(simulator)
+    for key in ("down", "up", "down", "enter"):
+        simulator.keypress(key)
+        time.sleep(0.1)
+    _wait_rows(simulator, lambda r: r[0] == "bbb")
+    _quit(simulator)
+
+
+def test_esc_while_loading_quits(simulator):
+    _launch_slowly(simulator)
+    simulator.keypress("esc")
+    simulator.wait_for_exit(timeout=5)
+    assert "recent 1 1 /data/t/a.lua" in _card(simulator, DATA + "/state.txt").read_text()

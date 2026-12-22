@@ -1,5 +1,8 @@
 app.json
 main.lua
+app.lua
+screen.lua
+rows.lua
 editor.lua
 buffer.lua
 textutil.lua

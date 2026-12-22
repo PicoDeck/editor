@@ -639,9 +639,9 @@ test("view: selection and syntax colours land on the right text", function()
     ed.settings.hl_line = false
     ed.doc.my, ed.doc.mx, ed.doc.cy, ed.doc.cx = 1, 8, 1, 11
     local row = View.render(ed)[1]
-    local kw = View.fg_code(View.theme.kw)
-    local sel = View.bg_code(View.theme.sel_bg)
-    ok(row:find(kw .. View.bg_code(View.theme.bg) .. "local", 1, true), row)
+    local kw = require("rows").fg_code(View.theme.kw)
+    local sel = require("rows").bg_code(View.theme.sel_bg)
+    ok(row:find(kw .. require("rows").bg_code(View.theme.bg) .. "local", 1, true), row)
     ok(row:find(sel .. "ell", 1, true), row)
     eq(View.strip(row), "local hello")
 end)
@@ -2214,7 +2214,7 @@ test("browser: a search over long names is quick", function()
     ed:open_path("/p/main.lua"); ed:key("C-o")
 end)
 
--- Every bound key is one the device's keyboard can send (main.lua's
+-- Every bound key is one the device's keyboard can send (app.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).
 test("bindings are keys the keyboard can send", function()

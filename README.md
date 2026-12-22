@@ -191,9 +191,10 @@ files listed in `files.txt` to `/apps/editor/` on the SD card.
 ## Development
 
 `make test` runs the host tests (`lua tests/unit/run.lua`; any Lua 5.4).
-Everything but `main.lua` is plain Lua with no device calls, so the tests
-drive the whole editor with synthetic keys, an in-memory filesystem and a
-scripted host. `make test32` runs them on a Lua built from PicoDeck's sources
+`main.lua` draws the first screen and loads the rest, `app.lua` is the device
+side and `screen.lua` the drawing they share. Everything else is plain Lua with
+no device calls, so the tests drive the whole editor with synthetic keys, an
+in-memory filesystem and a scripted host. `make test32` runs them on a Lua built from PicoDeck's sources
 with the device's 32-bit integers and floats, which a desktop Lua does not
 catch (a decimal literal over 2^31 is a float there).
 

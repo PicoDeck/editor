@@ -2,7 +2,7 @@
 -- (picocalc.sys.open) by ending the editor and starting it again afterwards,
 -- so a run is: save what the run uses, note the open files (the session),
 -- hand over; and on the way back, reopen them and go to the error, if the
--- error log got one. Pure Lua: the device's part is host.run (main.lua).
+-- error log got one. Pure Lua: the device's part is host.run (app.lua).
 
 local fileio = require("fileio")
 

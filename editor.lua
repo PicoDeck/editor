@@ -12,11 +12,17 @@ local Buffer = require("buffer")
 local syntax = require("syntax")
 local fileio = require("fileio")
 local runner = require("runner")
-local Browser = require("browser")
-local outline = require("outline")
-local definition = require("definition")
-local replacer = require("replacer")
-local evaluate = require("evaluate")
+
+-- Compiled when first used: together they are a quarter of the editor, and
+-- everything loaded at the start is waited for at every start.
+local function later(name)
+    return setmetatable({}, { __index = function(_, k) return require(name)[k] end })
+end
+local Browser = later("browser")
+local outline = later("outline")
+local definition = later("definition")
+local replacer = later("replacer")
+local evaluate = later("evaluate")
 
 local Editor = {}
 Editor.__index = Editor
@@ -2678,7 +2684,7 @@ end
 
 -- ── Recovery copies ──
 -- A modified document is copied to <data>/recover-<id>.txt when the keys
--- stop for a while (main.lua calls autosave), and the copy is removed once
+-- stop for a while (app.lua calls autosave), and the copy is removed once
 -- the document is saved or closed. One still there at the next start (the
 -- battery ran out, the app was closed from the system menu) is offered on
 -- the start screen.

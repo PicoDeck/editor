@@ -4,88 +4,16 @@
 
 local tu     = require("textutil")
 local syntax = require("syntax")
+local Rows   = require("rows")
 
 local View = {}
 
-local function rgb(r, g, b) return { r, g, b } end
-
-View.theme = {
-    fg        = rgb(214, 214, 214),
-    bg        = rgb(0, 0, 0),
-    line_bg   = rgb(24, 24, 38),
-    sel_bg    = rgb(44, 78, 150),
-    match_bg  = rgb(110, 88, 0),
-    brace_bg  = rgb(80, 80, 96),
-    gutter_fg = rgb(96, 96, 112),
-    gutter_bg = rgb(14, 14, 22),
-    gutter_cur= rgb(232, 200, 96),
-    mark      = rgb(255, 120, 200),
-    dim       = rgb(96, 96, 110),
-    ws        = rgb(64, 64, 84),
-    kw  = rgb(120, 168, 255),
-    ty  = rgb(232, 120, 130),
-    fn  = rgb(100, 208, 200),
-    str = rgb(150, 200, 120),
-    num = rgb(214, 156, 100),
-    com = rgb(112, 122, 140),
-    pre = rgb(196, 128, 224),
-    op  = rgb(230, 196, 120),
-    key = rgb(110, 180, 240),
-    hd  = rgb(240, 200, 110),
-    add = rgb(130, 210, 120),
-    del = rgb(232, 110, 110),
-}
-
-local esc_cache = {}
-local function fg_code(c)
-    local k = c[1] * 65536 + c[2] * 256 + c[3]
-    local s = esc_cache[k]
-    if not s then
-        s = string.format("\27[38;2;%d;%d;%dm", c[1], c[2], c[3])
-        esc_cache[k] = s
-    end
-    return s
-end
-local bg_cache = {}
-local function bg_code(c)
-    local k = c[1] * 65536 + c[2] * 256 + c[3]
-    local s = bg_cache[k]
-    if not s then
-        s = string.format("\27[48;2;%d;%d;%dm", c[1], c[2], c[3])
-        bg_cache[k] = s
-    end
-    return s
-end
-View.fg_code, View.bg_code = fg_code, bg_code
-View.RESET = "\27[0m"
+View.theme, View.RESET, View.encode = Rows.theme, Rows.RESET, Rows.encode
 
 -- Remove the colour codes (tests).
 function View.strip(s)
     return (s:gsub("\27%[[%d;]*m", ""))
 end
-
--- Run-length encode cells into a string: chars[i], fgs[i], bgs[i].
-local function encode(chars, fgs, bgs, n)
-    local out = {}
-    local cur_fg, cur_bg
-    local run = {}
-    local function flush()
-        if #run > 0 then out[#out + 1] = table.concat(run); run = {} end
-    end
-    for i = 1, n do
-        local f, b = fgs[i], bgs[i]
-        if f ~= cur_fg or b ~= cur_bg then
-            flush()
-            out[#out + 1] = fg_code(f) .. bg_code(b)
-            cur_fg, cur_bg = f, b
-        end
-        run[#run + 1] = chars[i]
-    end
-    flush()
-    out[#out + 1] = View.RESET
-    return table.concat(out)
-end
-View.encode = encode
 
 -- The screen rows from the document's top anchor: { {y, seg, c0, c1}, ... }
 -- (cells c0 .. c1-1 of line y's display text). Rows past the end have y nil.
