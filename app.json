@@ -1,8 +1,8 @@
 {
     "id": "net.picodeck.editor",
     "name": "Text Editor",
-    "description": "Nano-style text editor: undo, search and replace, syntax colours, several files",
-    "version": "2.0.0",
+    "description": "Small Lua IDE and text editor: run code, browse projects, search and replace, syntax colours",
+    "version": "2.0.1",
     "author": "PicoDeck",
     "requirements": [
         "filesystem",
