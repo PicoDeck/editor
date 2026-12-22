@@ -416,6 +416,14 @@ local function more_keys()
     return #key_queue > 0
 end
 
+-- A system menu item's action, run by the main loop. The start screen gives
+-- way to it ("__menu").
+local pending = nil
+local function from_menu(action)
+    pending = action
+    key_queue[#key_queue + 1] = { "__menu" }
+end
+
 -- The next key, redrawing with draw() now and then (the cursor blink).
 local function next_key(draw)
     local last = now()
@@ -814,7 +822,8 @@ local function pick(title, items, opts)
         end
         draw_rows(rows, #vis, top, list_rows)
         bar()
-        disp.drawText(6, TY, #vis == 0 and "No match" or "Enter: choose  Esc: back", C_DIM, C_BAR)
+        disp.drawText(6, TY, #vis == 0 and "No match" or
+            opts.home and filter == "" and "Enter: choose  Esc: quit" or "Enter: choose  Esc: back", C_DIM, C_BAR)
         local pos = #vis > 0 and (sel .. "/" .. #vis) or "0"
         disp.drawText(320 - 6 - disp.textWidth(pos), TY, pos, C_DIM, C_BAR)
         disp.flush()
@@ -825,7 +834,8 @@ local function pick(title, items, opts)
         local k = next_key(draw)
         local name, ch = k[1], k[2]
         local n = #vis
-        if name == "esc" then
+        if name == "__menu" and opts.home then return nil
+        elseif name == "esc" then
             if filter ~= "" then filter = ""; refilter() else return nil end
         elseif name == "enter" then
             local it = vis[sel] and items[vis[sel]]
@@ -925,6 +935,7 @@ end
 host.prompt = prompt
 host.ask = ask
 host.pick = pick
+function host.pending() return pending end
 host.list = list
 host.progress = progress
 function host.default_dir()
@@ -998,6 +1009,8 @@ local function save_state(force)
     ed.state_dirty = false
     write_file(STATE_PATH, ed:state_text())
 end
+
+function host.save_state() save_state(true) end
 
 -- limit: a bigger clipboard is not kept (a run keeps more, to give it back).
 local function save_clip(limit)
@@ -1093,41 +1106,6 @@ end
 
 -- ── Main ─────────────────────────────────────────────────────────────────────
 
-local pending = nil   -- a system menu item's action, run by the main loop
-
-local function start_screen()
-    local recs = ed:recoveries()
-    if #ed.recent == 0 and #recs == 0 then
-        local p = ed:browse("Text Editor")
-        if not (p and ed:open_path(p)) then ed:new_file() end
-        return
-    end
-    local items = {}
-    for _, r in ipairs(recs) do
-        items[#items + 1] = { label = "Recover " .. r.name, right = "unsaved changes", rec = r }
-    end
-    local first = #items + 1
-    items[#items + 1] = { label = "New file", right = "" }
-    items[#items + 1] = { label = "Open a file...", right = "browse the card", browse = true }
-    for _, r in ipairs(ed.recent) do
-        items[#items + 1] = { label = fileio.basename(r.path), right = r.path, path = r.path }
-    end
-    -- the editor has no document yet: give the header something to show
-    ed:new_file()
-    local sel = #recs > 0 and 1 or math.min(#items, first + 2)
-    local i = pick("Text Editor", items, { selected = sel, filter = true })
-    if not i then return end
-    local it = items[i]
-    if it.rec then
-        ed:open_recovery(it.rec)
-    elseif it.browse then
-        local p = ed:browse("Open")
-        if p then ed:open_path(p) end
-    elseif it.path then
-        ed:open_path(it.path)
-    end
-end
-
 local function run_key(name, ch)
     local ok, err = pcall(ed.key, ed, name, ch)
     if not ok then
@@ -1165,8 +1143,8 @@ local function main()
         if #bad > 0 then ed:error("keys.txt: cannot use: " .. bad[1]) end
     end
 
-    sys.addMenuItem("Save", function() pending = "save" end)
-    sys.addMenuItem("Save all and quit", function() pending = "save_quit" end)
+    sys.addMenuItem("Save", function() from_menu("save") end)
+    sys.addMenuItem("Save all and quit", function() from_menu("save_quit") end)
     sys.addMenuItem("Quit without saving", function()
         save_state(true)
         for _, d in ipairs(ed.docs) do ed:drop_recovery(d) end
@@ -1181,14 +1159,14 @@ local function main()
         ed:new_file()
         ed:open_path(APP_FILE)
     else
-        start_screen()
+        ed:home(true)
     end
     if not ed.doc then ed:new_file() end
 
     local last_draw = now()
     local drawn_msg = nil
     local last_key = now()
-    draw_editor()
+    if not ed.quit then draw_editor() end
     while not ed.quit do
         poll_keys()
         local had = #key_queue > 0
@@ -1196,7 +1174,7 @@ local function main()
         local tk = TIMING and had and sys.getTimeUs()
         while #key_queue > 0 and not ed.quit do
             local k = pop_key()
-            run_key(k[1], k[2])
+            if k[1] ~= "__menu" then run_key(k[1], k[2]) end
         end
         if tk then t_keys = t_keys + sys.getTimeUs() - tk end
         if pending then

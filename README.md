@@ -168,7 +168,7 @@ firmware also asks once after the editor is first installed.)
 | Home (Shift+Tab) | Start of the text, then of the line |
 | End (Shift+Del) | End of the line |
 | PgUp / PgDn, Ctrl+Up / Ctrl+Down | Page up / down |
-| Esc | Drop the selection, then close the file |
+| Esc | Drop the selection, then go to the start screen (the files stay open); there, quit |
 | F8 (Shift+F3) / F9 (Shift+F4) | Record keys (again to stop) / play them back |
 
 In prompts, Up and Down step through the history, Tab completes a path, and

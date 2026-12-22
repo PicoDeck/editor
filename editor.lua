@@ -2665,11 +2665,13 @@ end
 
 -- Close every document (asking for each); true when all closed.
 function Editor:quit_all()
+    local current = self.doc
     while #self.docs > 0 do
         local d = self.docs[#self.docs]
         if d.buf:modified() then self:switch_to(d) end
         if not self:close_doc(d) then self.quit = false; return false end
     end
+    self:remember(current)       -- the first one offered next time
     self.quit = true
     return true
 end
@@ -2823,6 +2825,70 @@ function Editor:browse(title)
     local view = Browser.new(self, title)
     self.host.list(view)
     return view.result
+end
+
+-- The start screen: the open files, the recent ones, a new one or the browser,
+-- and unsaved work from last time. Esc in a file comes here, with the files
+-- left open; Esc here quits. start: the editor has just been started.
+function Editor:home(start)
+    local host = self.host
+    self.msg_err = false
+    if start and #self.recent == 0 and #self:recoveries() == 0 then
+        local p = self:browse("Text Editor")
+        if p and self:open_path(p) then return end
+    end
+    if not self.doc then self:new_file() end      -- a header to draw
+    local browsed = false
+    while not (host.pending and host.pending()) and not self.msg_err do
+        local items, sel, own = {}, nil, {}
+        for _, d in ipairs(self.docs) do if d.recover_file then own[d.recover_file] = true end end
+        for _, r in ipairs(self:recoveries()) do
+            if not own[r.file] then
+                items[#items + 1] = { label = "Recover " .. r.name, right = "unsaved changes", rec = r }
+                sel = 1
+            end
+        end
+        local new = #items + 1
+        items[new] = { label = "New file", right = "" }
+        items[new + 1] = { label = "Open a file...", right = "browse the card", browse = true }
+        for _, d in ipairs(self.docs) do
+            if not pristine(d) then
+                items[#items + 1] = { label = self:doc_name(d) .. (d.buf:modified() and " [+]" or ""),
+                                      right = d.path or "open", doc = d }
+                if d == self.doc then sel = #items end
+            end
+        end
+        for _, r in ipairs(self.recent) do
+            if not self:find_doc(r.path) then
+                items[#items + 1] = { label = fileio.basename(r.path), right = r.path, path = r.path }
+            end
+        end
+        sel = browsed and new + 1 or sel or items[new + 2] and new + 2 or new
+        local i = host.pick("Text Editor", items, { selected = sel, filter = true, home = true })
+        local it = items[i]
+        browsed = false
+        if not it then
+            if not (host.pending and host.pending()) then self:quit_all() end
+            return
+        elseif it.rec then
+            if self:open_recovery(it.rec) then return end
+        elseif it.doc then
+            self:switch_to(it.doc)
+            return
+        elseif it.browse then
+            local p = self:browse("Open")
+            if p and self:open_path(p) then return end
+            browsed = true
+        elseif it.path then
+            if self:open_path(it.path) then return end
+        else
+            for _, d in ipairs(self.docs) do
+                if pristine(d) then self:switch_to(d); return end
+            end
+            self:new_file()
+            return
+        end
+    end
 end
 
 cmd("open", "Browse and open files...", function(ed)
@@ -3046,11 +3112,15 @@ cmd("palette", "Command menu", function(ed) ed:palette("Commands") end, { ro = t
 bind("help", "f1")
 bind("palette", "C-p", "A-m")
 
-cmd("escape", "Cancel selection / close", function(ed)
+cmd("escape", "Cancel selection / start screen", function(ed)
     local d = ed.doc
     if d.my then ed:clear_mark(); ed.search.active = false; return end
     if ed.search.active then ed.search.active = false; return end
-    ed:close_doc(d)
+    -- the device may be left lying there: keep everything first
+    ed:remember(d)
+    ed:autosave()
+    if ed.host.save_state then ed.host.save_state() end
+    ed:home()
 end, { ro = true, hidden = true })
 bind("escape", "esc")
 
@@ -3087,7 +3157,8 @@ local TIPS = {
     "Ctrl+O: type part of a name to find a file",
     "Ctrl+O: Ctrl+N new, Ctrl+R rename, Del delete",
     "Ctrl+O: Left goes up a folder, Ctrl+H hidden files",
-    "Esc: drops the selection, then closes the file",
+    "Esc: drops the selection, then the start screen",
+    "Esc there quits; Ctrl+Q closes just this file",
     "Cut with nothing selected cuts the line",
     "Ctrl+] completes a word; again for the next",
     "Ctrl+] after picocalc.fs. or util. lists what it has",

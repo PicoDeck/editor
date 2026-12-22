@@ -25,8 +25,8 @@ def _open_new_file(sim):
     stage(sim)
     sim.launch_app(APP)
     time.sleep(0.6)
-    sim.keypress("esc")     # the file browser it starts in
-    time.sleep(0.3)
+    _key(sim, "esc")        # the file browser it starts in, to the start screen
+    _key(sim, "enter")      # New file
 
 
 # Waiting for a key must not redraw and flush the screen flat out: a loop with
@@ -604,3 +604,44 @@ def test_completion_lists_what_the_firmware_has(simulator):
     assert _rows(simulator)[1].rstrip() == "fs.readFile"
     simulator.exit_app()
     simulator.wait_for_exit(timeout=10)
+
+
+# ── Esc: one step back ───────────────────────────────────────────────────────
+
+def test_esc_goes_to_the_start_screen_and_back_and_quits_from_there(simulator):
+    _write(simulator, "data/t/a.lua", "one\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/t/a.lua")
+    time.sleep(0.8)
+    _type(simulator, "x")
+    _key(simulator, "esc")
+    rows = _rows(simulator)
+    assert "New file" in rows[1] and "Open a file" in rows[2] and "a.lua [+]" in rows[3], rows
+    assert any(p.name.startswith("recover-") for p in _card(simulator, DATA).iterdir())
+    _key(simulator, "enter")               # the file is the one selected
+    assert _rows(simulator)[0] == "xone"
+    _ctrl(simulator, "z")                  # and has its undo history
+    assert _rows(simulator)[0] == "one"
+    _key(simulator, "esc")
+    _key(simulator, "up")
+    _key(simulator, "enter")               # the browser
+    _key(simulator, "esc")                 # back to the start screen
+    assert "New file" in _rows(simulator)[1]
+    _key(simulator, "esc")                 # and out: nothing is unsaved
+    simulator.wait_for_exit(timeout=10)
+
+
+def test_the_system_menu_saves_from_the_start_screen(simulator):
+    path = _write(simulator, "data/t/a.lua", "one\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/t/a.lua")
+    time.sleep(0.8)
+    _type(simulator, "x")
+    _key(simulator, "esc")
+    simulator.keypress("menu")
+    time.sleep(0.4)
+    _key(simulator, "enter")
+    time.sleep(0.5)
+    assert _card(simulator, "data/t/a.lua").read_text() == "xone\n"
+    assert _rows(simulator)[0] == "xone"      # the file, not a screen in the way
+    _quit(simulator)

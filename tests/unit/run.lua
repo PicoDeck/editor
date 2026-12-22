@@ -452,8 +452,62 @@ end)
 
 test("closing the last file quits", function()
     local ed = make("x\n")
-    ed:key("esc")
+    ed:key("C-q")
     ok(ed.quit)
+end)
+
+-- the start screen's rows, and the one selected
+local function home_rows(items, opts)
+    local out = {}
+    for i, it in ipairs(items) do out[i] = (i == opts.selected and "> " or "") .. it.label end
+    return out
+end
+
+test("esc in a file: the start screen, the file still open; esc there quits", function()
+    local rows
+    local ed, fs = make("x\n", { pick = { function(_, items, opts) rows = home_rows(items, opts); return opts.selected end,
+        false }, ask = { "c", "n" } }, { ["/t/b.txt"] = "b\n" })
+    fs.mkdir("/data/editor")
+    local a = ed.doc
+    ed:open_path("/t/b.txt"); local b = ed.doc
+    ed:switch_to(a); ed:type("new"); ed:key("esc")
+    lines(rows, { "New file", "Open a file...", "> a.txt [+]", "b.txt" })
+    eq(ed.doc, a); ok(not ed.quit); eq(#ed.docs, 2); eq(a.buf:line(1), "newx")
+    eq(#ed:recoveries(), 1, "kept while the screen is up, and not offered there")
+    ed:key("C-z"); eq(a.buf:line(1), "x", "undo is still there"); ed:key("C-y")
+    ed:key("esc"); ok(not ed.quit, "asked, and cancelled"); ok(#ed.docs >= 1)
+    ed.host.script.pick = { false }
+    ed:key("esc"); ok(ed.quit); eq(ed.recent[1].path, "/t/a.txt")
+end)
+
+test("start screen: the browser's esc comes back to it", function()
+    local seen = {}
+    local function look(answer)
+        return function(_, items, opts) seen[#seen + 1] = home_rows(items, opts)[opts.selected]; return answer end
+    end
+    local ed = make(nil, { browse = { false, false, "/t/b.txt" }, pick = { look(2), look(2) } }, { ["/t/b.txt"] = "b\n" })
+    ed:home(true)
+    lines(seen, { "> New file", "> Open a file..." })
+    eq(ed.doc.path, "/t/b.txt"); eq(#ed.docs, 1)
+end)
+
+test("start screen: esc quits at once with nothing open; new file uses the empty one", function()
+    local ed = make(nil, { browse = { false }, pick = { false } })
+    ed:home(true); ok(ed.quit)
+    ed = make(nil, { pick = { 1, 1 } })
+    ed:key("esc"); eq(#ed.docs, 1); ok(not ed.quit)
+    ed:type("x"); ed:key("esc"); eq(#ed.docs, 2); eq(ed.doc.buf:line(1), "")
+end)
+
+test("start screen: gives way to the system menu, and shows an error in the editor", function()
+    local ed = make("x\n", { pick = { false } })
+    local waiting = false
+    ed.host.pending = function() return waiting end
+    ed.host.pick = function() waiting = "save"; return nil end
+    ed:key("esc"); ok(not ed.quit); eq(#ed.docs, 1)
+    ed = make("x\n", { pick = { 4 } }, { ["/t/d/x"] = "" })
+    ed.recent = { { path = "/t/d", y = 1, x = 1 } }
+    ed:key("esc"); ok(ed.msg_err); eq(ed.doc.path, "/t/a.txt")
 end)
 
 test("esc clears a selection first", function()
