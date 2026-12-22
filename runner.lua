@@ -27,8 +27,21 @@ end
 -- a script only its folder's own files (require finds no others).
 local function used_by(d, target, is_app)
     if not d.path then return false end
-    if is_app then return d.path:sub(1, #target + 1) == target .. "/" end
-    return fileio.dir_of(d.path) == fileio.dir_of(target)
+    if is_app then return fileio.within(d.path, target) end
+    return fileio.same(fileio.dir_of(d.path), fileio.dir_of(target))
+end
+
+-- Copy all unsaved work to the card. False (with a message) when some of it
+-- cannot be: too big, or the card is full.
+function M.keep_unsaved(ed)
+    ed:autosave()
+    for _, d in ipairs(ed.docs) do
+        if d.buf:modified() and d.recovered_version ~= d.buf.version then
+            ed:error("Save " .. ed:doc_name(d) .. " first: it cannot be kept")
+            return false
+        end
+    end
+    return true
 end
 
 -- Save the files the run uses, and copy the other unsaved ones, which come
@@ -58,14 +71,7 @@ local function prepare(ed, target, is_app)
             return false
         end
     end
-    ed:autosave()
-    for _, d in ipairs(ed.docs) do
-        if d.buf:modified() and d.recovered_version ~= d.buf.version then
-            ed:error("Save " .. ed:doc_name(d) .. " first: it cannot be kept")
-            return false
-        end
-    end
-    return true
+    return M.keep_unsaved(ed)
 end
 
 -- Run the app folder the current file is in, else the file itself;

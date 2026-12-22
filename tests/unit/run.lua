@@ -1418,6 +1418,8 @@ test("browser: delete asks, and an open file is then unsaved", function()
     ed:key("C-o"); eq(fs.files["/p/lib/util.lua"], nil); eq(fs.dirs["/p/lib"], nil)
     eq(asked[1], "Delete lib/ and 1 file?"); eq(asked[2], "n", "Enter keeps it")
     ok(ed.doc.buf:modified(), "still open, unsaved")
+    ed.host.script.prompt = { function(_, default) return default end }
+    ed.host.script.ask = { "y" }
     ed:key("C-s"); eq(fs.files["/p/lib/util.lua"], "return {}\n", "saved again, folder and all")
 end)
 
@@ -1932,6 +1934,7 @@ local function here(text, before, files)
         return { v.error_at and "enter" or "esc" }
     end } }, files)
     ed.host.globals = { picocalc = { fs = { delete = print, SEEK = 2 }, sys = { exit = print, getTimeMs = print } } }
+    fileio.fs.mkdir("/data/editor")
     ed:open_path("/p/main.lua")
     if before then before(ed) end
     ed:key("C-S-p")
@@ -2041,6 +2044,120 @@ test("complete: words of the file, when the table is not known", function()
     eq(complete("speed = 1\nthing.sp|"), "thing.speed")
     eq(complete("speed = 1\nx = a..sp|"), "x = a..speed")
     local _, ed = complete("thing.|"); eq(ed.msg, "No word to complete")
+end)
+
+-- ── What the review found ──
+
+local function deleting(script)
+    script.ask = { "y" }
+    local ed, fs = tree_ed({ "/p/main.lua", "/p/lib/util.lua" }, script)
+    fs.mkdir("/data/editor")
+    ed.host.run = function() return false, "cancelled" end
+    return ed, fs
+end
+
+test("a deleted file stays deleted: a run does not save it again", function()
+    local ed, fs = deleting({ keys = { { "del" } } })
+    ed:key("C-o")
+    eq(fs.files["/p/lib/util.lua"], nil); eq(ed:doc_name(), "util.lua (deleted)")
+    ed:switch_to(ed:find_doc("/p/main.lua")); ed:key("f5")
+    eq(ed.msg, "Not run"); eq(fs.files["/p/lib/util.lua"], nil)
+    eq(#ed:recoveries(), 1, "its text is kept")
+end)
+
+test("another file given a deleted one's name is not written over", function()
+    local ed, fs = deleting({ prompt = { "lib/util.lua" }, keys = { function(v)
+        v:key("del"); v:select("/p/app2.lua"); v:key("C-r"); return {}
+    end } })
+    fs.files["/p/app2.lua"] = "return 2\n"
+    ed:key("C-o")
+    eq(fs.files["/p/lib/util.lua"], "return 2\n")
+    ed:switch_to(ed:find_doc("/p/main.lua")); ed:key("f5")
+    eq(fs.files["/p/lib/util.lua"], "return 2\n")
+    ok(ed:open_path("/p/lib/util.lua")); eq(ed.doc.buf:line(1), "return 2"); eq(#ed.docs, 3)
+end)
+
+test("a name that an open file waits to be saved under is not given away", function()
+    local err = {}
+    local ed, fs = tree_ed({ "/p/main.lua", "/p/new.lua" }, { prompt = { "new.lua", "NEW.lua" }, keys = { function(v)
+        v:select("/p/main.lua"); v:key("C-r"); err[1] = v.note
+        v:key("C-n"); err[2] = v.note
+        return {}
+    end } })
+    ed:key("C-o")
+    eq(err[1], "new.lua is open: close it first"); eq(err[2], "NEW.lua is open, not saved yet")
+    ok(fs.files["/p/main.lua"]); eq(fs.files["/p/new.lua"], nil)
+end)
+
+test("save as: not over a file that is open too", function()
+    local ed, fs = tree_ed({ "/p/main.lua", "/p/lib/util.lua" }, { prompt = { "/p/MAIN.lua" } })
+    local was = fs.files["/p/main.lua"]
+    ed:run("save_as")
+    ok(ed.msg_err); eq(fs.files["/p/main.lua"], was); eq(ed.doc.path, "/p/lib/util.lua")
+end)
+
+test("one file under two spellings is one document", function()
+    local ed, fs = tree_ed({ "/p/lib/util.lua" }, { prompt = { "tool.lua" }, keys = { { "C-r" } } })
+    ed:type("-- ")
+    local d = ed.doc
+    eq(ed:open_path("/P/Lib/Util.lua"), d); eq(#ed.docs, 1)
+    ed.doc.path = "/p/LIB/UTIL.lua"          -- opened by a name typed so
+    ed:key("C-o")
+    eq(fs.files["/p/lib/util.lua"], nil); eq(d.path, "/p/lib/tool.lua")
+    ed:key("C-s"); eq(fs.files["/p/lib/tool.lua"], "-- return {}\n")
+end)
+
+test("definition: a module open under another spelling keeps its changes", function()
+    local ed = make(nil, nil, { ["/p/app.json"] = "{}", ["/p/main.lua"] = "local u = require('util')\n",
+        ["/p/Util.lua"] = "return {}\n" })
+    ed:open_path("/p/Util.lua"); ed:type("-- mine "); local d = ed.doc
+    ed:open_path("/p/main.lua"); ed.doc.cx = 20
+    ed:key("C-S-d")
+    eq(ed.doc, d); eq(#ed.docs, 2)
+end)
+
+test("recovery: a copy opened beside its open file keeps a copy of its own", function()
+    local ed, fs = make("one\n"); fs.mkdir("/data/editor")
+    ed:type("x"); ed:autosave()
+    local item = ed:recoveries()[1]
+    local a = ed.doc
+    local b = ed:open_recovery(item)
+    eq(b.path, nil); a.buf:mark_unsaved(); ed:autosave()
+    ok(a.recover_file ~= b.recover_file); eq(#ed:recoveries(), 2)
+    ed:drop_recovery(b); ok(fs.files[a.recover_file])
+end)
+
+test("run here: not while unsaved work cannot be kept", function()
+    local ed = make(nil, { keys = {} }, { ["/p/main.lua"] = "print(1)" })
+    ed:open_path("/p/main.lua"); ed:type(" ")
+    fileio.fs.fail_write = "recover"
+    ed:key("C-S-p"); eq(ed.msg, "Save main.lua first: it cannot be kept")
+end)
+
+test("run here: the editor's collector is left alone", function()
+    ok(tonumber(here("collectgarbage('stop')\ncollectgarbage('incremental')\ncollectgarbage()\nprint(collectgarbage('count'))")[1]))
+    ok(collectgarbage("isrunning"))
+    local seen = table.concat((here("collectgarbage('what')"))); ok(seen:find("invalid option"), seen)
+end)
+
+test("browser: ../ moves a file up; a missing folder is said to be missing", function()
+    local note
+    local ed, fs = tree_ed({ "/p/lib/util.lua" }, { prompt = { "gone/", "../" }, keys = { function(v)
+        v:key("C-r"); note = v.note; v:key("C-r"); return {}
+    end } })
+    ed:key("C-o")
+    eq(note, "No folder /p/lib/gone"); eq(fs.files["/p/util.lua"], "return {}\n"); eq(ed.doc.path, "/p/util.lua")
+end)
+
+test("browser: a search over long names is quick", function()
+    local files = { ["/p/app.json"] = "{}", ["/p/main.lua"] = "" }
+    for i = 1, 600 do files["/p/node_modules/some-module-" .. i .. "/dist/esm/internal/helpers/index.test.js"] = "" end
+    local ed = make(nil, { keys = { function(v)
+        v:set_filter("mnjs"); ok(#v.rows > 0)
+        local t = os.clock(); v:set_filter("eessttq"); ok(os.clock() - t < 0.5); eq(#v.rows, 0)
+        return {}
+    end } }, files)
+    ed:open_path("/p/main.lua"); ed:key("C-o")
 end)
 
 -- Every bound key is one the device's keyboard can send (main.lua's

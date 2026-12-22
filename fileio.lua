@@ -108,6 +108,18 @@ function M.basename(path)
     return path:match("[^/]*$")
 end
 
+-- The card ignores case: Util.lua and util.lua are one file.
+function M.same(a, b)
+    return a == b or a ~= nil and b ~= nil and a:lower() == b:lower()
+end
+
+-- Is path dir itself, or something under it?
+function M.within(path, dir)
+    if dir == "/" then return true end
+    path, dir = path:lower(), dir:lower()
+    return path == dir or path:sub(1, #dir + 1) == dir .. "/"
+end
+
 -- Make a folder and those above it. True when it is there.
 function M.mkdirs(dir)
     local fs = M.fs

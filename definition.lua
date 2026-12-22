@@ -404,7 +404,7 @@ end
 
 local function go(ed, hit)
     local d = ed.doc
-    if hit.path ~= d.path then
+    if not fileio.same(hit.path, d.path) then
         d = ed:open_path(hit.path)
         if not d then return end
     end
@@ -514,7 +514,7 @@ function M.go(ed)
         local paths, others = nil, {}
         paths, all = fileio.walk(root, { max = MAX_FILES })
         for _, p in ipairs(paths) do
-            if p ~= d.path and syntax.detect(p) == key then others[#others + 1] = p end
+            if not fileio.same(p, d.path) and syntax.detect(p) == key then others[#others + 1] = p end
         end
         for i, p in ipairs(others) do
             if ed.host.progress and ed.host.progress("Looking in " .. #others .. " files (Esc stops)", i, #others) then

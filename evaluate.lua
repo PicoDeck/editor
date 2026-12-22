@@ -11,10 +11,13 @@ local M = {}
 
 M.MAX_LINES = 2000      -- a program that prints more is stopped
 
-local BASE = { "assert", "collectgarbage", "error", "getmetatable", "ipairs", "next", "pairs", "pcall",
+local BASE = { "assert", "error", "getmetatable", "ipairs", "next", "pairs", "pcall",
     "rawequal", "rawget", "rawlen", "rawset", "select", "setmetatable", "tonumber", "tostring", "type",
     "xpcall", "_VERSION" }
 local LIBS = { "string", "table", "math", "utf8", "coroutine" }
+
+local COLLECTOR = { stop = 0, restart = 0, setpause = 200, setstepmul = 100,
+    generational = "generational", incremental = "generational" }
 
 local concat, tostring, gmatch = table.concat, tostring, string.gmatch
 
@@ -74,6 +77,11 @@ function M.eval(text, name, out, opts)
     for _, k in ipairs(BASE) do env[k] = _G[k] end
     for _, k in ipairs(LIBS) do env[k] = _G[k] end
     env._G = env
+    -- the collector is the editor's too: a program may use it, not set it
+    function env.collectgarbage(opt, ...)
+        if COLLECTOR[opt] then return COLLECTOR[opt] end
+        return collectgarbage(opt or "collect", ...)
+    end
     local count, ended = 0, nil
     local function check()
         if not ended and opts.stop and opts.stop() then ended = "Stopped" end
@@ -207,7 +215,7 @@ function M.run(ed)
         if text:sub(1, 1) == "#" then text = "--" .. text end
         what = "the file"
     end
-    ed:autosave()       -- should it never end
+    if not runner.keep_unsaved(ed) then return end      -- should it never end
 
     -- errors name files by these, short enough for Lua to leave whole
     local files = {}

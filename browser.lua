@@ -17,10 +17,7 @@ local function parent(path)
     local d = fileio.dir_of(path)
     return d == "" and "/" or d
 end
--- Is path dir itself, or something under it?
-local function within(path, dir)
-    return dir == "/" or path == dir or path:sub(1, #dir + 1) == dir .. "/"
-end
+local within, same = fileio.within, fileio.same
 local function short(name, n)
     if #name <= n then return name end
     return name:sub(1, n - 2) .. ".."
@@ -98,7 +95,7 @@ function Browser:build()
                 local path = join(dir, e.name)
                 rows[#rows + 1] = { path = path, name = e.name, is_dir = e.is_dir,
                                     size = e.size, depth = depth }
-                if e.is_dir and self.tree.open[path] then add(path, depth + 1) end
+                if e.is_dir and self.tree.open[path:lower()] then add(path, depth + 1) end
             end
         end
         add(root, 0)
@@ -109,7 +106,7 @@ end
 
 function Browser:select(path)
     for i, r in ipairs(self.rows) do
-        if r.path == path and not r.up then self.sel = i; return true end
+        if same(r.path, path) and not r.up then self.sel = i; return true end
     end
     return false
 end
@@ -117,8 +114,8 @@ end
 -- Open the folders above path, and select it.
 function Browser:reveal(path)
     local dir = parent(path)
-    while dir ~= self.tree.root and dir ~= "/" do
-        self.tree.open[dir] = true
+    while not same(dir, self.tree.root) and dir ~= "/" do
+        self.tree.open[dir:lower()] = true
         dir = parent(dir)
     end
     self:build()
@@ -130,7 +127,7 @@ function Browser:go_up()
     local was = self.tree.root
     if was == "/" then return end
     self.tree.root = parent(was)
-    self.tree.open[was] = true
+    self.tree.open[was:lower()] = true
     self.files = nil
     self:build()
     self:select(was)
@@ -172,14 +169,22 @@ function Browser:search(rows)
     if not self.files then load_files(self) end
     local want = self.filter:lower():gsub("%s+", "")
     if want == "" then return end
-    local loose = {}
-    for c in want:gmatch(".") do loose[#loose + 1] = c:gsub("%p", "%%%0") end
-    loose = table.concat(loose, ".-")
+    local letters = {}
+    for c in want:gmatch(".") do letters[#letters + 1] = c end
+    -- a letter at a time: as a pattern (a.-b.-c) a long path takes for ever
+    local function loose(s)
+        local at = 0
+        for i = 1, #letters do
+            at = s:find(letters[i], at + 1, true)
+            if not at then return false end
+        end
+        return true
+    end
     local found = {}
     for _, f in ipairs(self.files) do
         local at = f.base:find(want, 1, true)
         local rank = at == 1 and 1 or at and 2 or f.key:find(want, 1, true) and 3 or
-            f.base:find(loose) and 4 or f.key:find(loose) and 5
+            loose(f.base) and 4 or loose(f.key) and 5
         if rank then
             f.rank = rank
             found[#found + 1] = f
@@ -223,7 +228,7 @@ function Browser:visible(n)
         if r.up then
             left, right = "../", "up"
         else
-            local mark = r.is_dir and (self.tree.open[r.path] and "- " or "+ ") or "  "
+            local mark = r.is_dir and (self.tree.open[r.path:lower()] and "- " or "+ ") or "  "
             if r.where then mark = "" end
             left = string.rep("  ", r.depth) .. mark .. r.name .. (r.is_dir and "/" or "")
             local d = not r.is_dir and self.ed:find_doc(r.path)
@@ -262,9 +267,10 @@ end
 
 -- A name typed for something in dir: its path, or nil and why not. A name
 -- with a / in it goes to another folder; one starting with / is a whole path.
-local function named(ed, dir, text)
+-- folder: the name of a folder alone, as ../ is, will do.
+local function named(ed, dir, text, folder)
     text = (text or ""):match("^%s*(.-)%s*$")
-    if text:gsub("[/.]", "") == "" then return nil, "No name given" end
+    if text:gsub("[/.]", "") == "" and not (folder and (text:find("^[./]*/$") or text == "..")) then return nil, "No name given" end
     if text:find('[%c"*:<>?|\\]') then return nil, "A name cannot have \" * : < > ? | \\" end
     return ed.normalize(text:sub(1, 1) == "/" and text or join(dir, text))
 end
@@ -279,6 +285,11 @@ function Browser:create()
     local path, why = named(self.ed, dir, text)
     if not path then self:say(why, true); return end
     local fs = fileio.fs
+    local open = self.ed:find_doc(path)
+    if open and not fs.exists(path) then
+        self:say(fileio.basename(path) .. " is open, not saved yet", true)
+        return
+    end
     if fs.exists(path) then
         self:refresh(within(path, self.tree.root) and path or nil)
         self:say(fileio.basename(path) .. " is there already", true)
@@ -290,7 +301,7 @@ function Browser:create()
         return
     end
     if folder then
-        self.tree.open[path] = true
+        self.tree.open[path:lower()] = true
     else
         local okw, err = fileio.save(path, { "" }, {})
         if not okw then self:say("Cannot make it: " .. tostring(err), true); return end
@@ -321,7 +332,7 @@ local function moved(ed, old, new)
     for _, r in ipairs(ed.grep_results and ed.grep_results.list or {}) do r.path = follow(r.path) or r.path end
     ed.last_dir = follow(ed.last_dir) or ed.last_dir
     local open = {}
-    for p in pairs(ed.tree.open) do open[follow(p) or p] = true end
+    for p in pairs(ed.tree.open) do open[(follow(p) or p):lower()] = true end
     ed.tree.open = open
     ed.state_dirty = true
 end
@@ -333,11 +344,16 @@ function Browser:rename()
     if self:protected(r.path) then self:say(name .. " cannot be renamed", true); return end
     local text = self.ed.host.prompt("Rename or move to:", name, {})
     if not text then return end
-    local path, why = named(self.ed, parent(r.path), text)
+    local path, why = named(self.ed, parent(r.path), text, true)
     if not path then self:say(why, true); return end
     if path == r.path then return end
     local fs = fileio.fs
-    if fs.isDir(path) and path:lower() ~= r.path:lower() then path = join(path, name) end
+    if fs.isDir(path) and path:lower() ~= r.path:lower() then path = join(path, name)
+    elseif not r.is_dir and text:find("/%s*$") then
+        self:say("No folder " .. path, true)
+        return
+    end
+    if path == r.path then return end
     if r.is_dir and path:lower() ~= r.path:lower() and within(path:lower(), r.path:lower()) then
         self:say("A folder cannot go inside itself", true)
         return
@@ -353,6 +369,14 @@ function Browser:rename()
     elseif not fs.isDir(parent(path)) then
         self:say("No folder " .. parent(path), true)
         return
+    end
+    -- a file not on the card yet can be open under that name: the next save
+    -- of it would go over this one
+    for _, d in ipairs(self.ed.docs) do
+        if d.path and within(d.path, path) and not within(d.path, r.path) then
+            self:say(short(self.ed:doc_name(d), 20) .. " is open: close it first", true)
+            return
+        end
     end
     if not fs.rename(from, path) then
         if from ~= r.path then fs.rename(from, r.path) end
@@ -387,14 +411,19 @@ function Browser:delete()
     if ed.host.ask("Delete " .. what .. "?", { { "n", "No" }, { "y", "Yes" } }) ~= "y" then return end
     local okd
     if r.is_dir then okd = fs.deleteRecursive(r.path) else okd = fs.delete(r.path) end
-    -- files still open have no copy on the card now: they are unsaved
+    -- Files still open have no copy on the card now. They are unsaved, and
+    -- let go of the name: a run must not bring them back, nor a save go over
+    -- another file given that name since. Saving one asks where, there first.
     local kept = 0
     for _, d in ipairs(ed.docs) do
         if d.path and within(d.path, r.path) and not fs.exists(d.path) then
             d.buf:mark_unsaved()
+            ed:drop_recovery(d)
+            d.path, d.was, d.recover_key = nil, d.path, nil
             kept = kept + 1
         end
     end
+    if kept > 0 then ed:autosave() end
     for i = #ed.recent, 1, -1 do
         if within(ed.recent[i].path, r.path) and not fs.exists(ed.recent[i].path) then table.remove(ed.recent, i) end
     end
@@ -417,7 +446,7 @@ end
 
 function Browser:toggle(open)
     local r = self.rows[self.sel]
-    self.tree.open[r.path] = open or nil
+    self.tree.open[r.path:lower()] = open or nil
     self:build()
 end
 
@@ -432,7 +461,7 @@ function Browser:key(name, ch)
     elseif name == "enter" then
         if not r then return end
         if r.up then self:go_up()
-        elseif r.is_dir then self:toggle(not self.tree.open[r.path])
+        elseif r.is_dir then self:toggle(not self.tree.open[r.path:lower()])
         else self.result, self.done = r.path, true end
     elseif name == "up" then self.sel = self.sel > 1 and self.sel - 1 or math.max(1, n)
     elseif name == "down" then self.sel = self.sel < n and self.sel + 1 or 1
@@ -442,12 +471,12 @@ function Browser:key(name, ch)
     elseif name == "end" then self.sel = math.max(1, n)
     elseif name == "right" and tree then
         if r and r.is_dir then
-            if not self.tree.open[r.path] then self:toggle(true)
+            if not self.tree.open[r.path:lower()] then self:toggle(true)
             elseif self.rows[self.sel + 1] and self.rows[self.sel + 1].depth > r.depth then self.sel = self.sel + 1 end
         end
     elseif name == "left" and tree then
-        if r and r.is_dir and self.tree.open[r.path] then self:toggle(false)
-        elseif r and not r.up and parent(r.path) ~= self.tree.root then self:select(parent(r.path))
+        if r and r.is_dir and self.tree.open[r.path:lower()] then self:toggle(false)
+        elseif r and not r.up and not same(parent(r.path), self.tree.root) then self:select(parent(r.path))
         else self:go_up() end
     elseif name == "bksp" then
         if tree then self:go_up() else self:set_filter(self.filter:sub(1, -2)) end

@@ -100,14 +100,14 @@ Editor.set_lang = set_lang
 
 function Editor:doc_name(d)
     d = d or self.doc
-    if not d.path then return "Untitled" end
+    if not d.path then return d.was and fileio.basename(d.was) .. " (deleted)" or "Untitled" end
     return fileio.basename(d.path)
 end
 
 -- The name for the header: from the app folder on ("rogue/main.lua"), or
 -- with the folder when another open file has the same name.
 function Editor:title(d)
-    if not d.path then return "Untitled" end
+    if not d.path then return self:doc_name(d) end
     if d.title and d.title_path == d.path and d.title_docs == #self.docs then return d.title end
     local name = fileio.basename(d.path)
     local app = runner.project_of(d.path)
@@ -167,7 +167,7 @@ end
 function Editor:remember(d)
     if not d.path then return end
     for i = #self.recent, 1, -1 do
-        if self.recent[i].path == d.path then table.remove(self.recent, i) end
+        if fileio.same(self.recent[i].path, d.path) then table.remove(self.recent, i) end
     end
     table.insert(self.recent, 1, { path = d.path, y = d.cy, x = d.cx })
     while #self.recent > 20 do table.remove(self.recent) end
@@ -2496,12 +2496,12 @@ bind("run_file", "C-f5")
 -- ── Files ──
 
 function Editor:find_doc(path)
-    for _, d in ipairs(self.docs) do if d.path == path then return d end end
+    for _, d in ipairs(self.docs) do if fileio.same(d.path, path) then return d end end
 end
 
 function Editor:restore_pos(d)
     for _, r in ipairs(self.recent) do
-        if r.path == d.path then
+        if fileio.same(r.path, d.path) then
             d.cy, d.cx = r.y, r.x
             local n = d.buf:count()
             if d.cy > n then d.cy = n end
@@ -2524,7 +2524,7 @@ function Editor:open_path(path)
     -- next copy would replace them
     if not self.opening_recovery then
         for _, item in ipairs(self:recoveries()) do
-            if item.path == path then
+            if fileio.same(item.path, path) then
                 local a = self.host.ask("Unsaved changes to " .. fileio.basename(path) ..
                     " from last time. Recover them?", { { "y", "Yes" }, { "n", "No, drop them" } })
                 if a == "y" then return self:open_recovery(item) end
@@ -2582,15 +2582,19 @@ function Editor:save_doc(d, ask)
     if d.readonly then self:error("Read-only: this file is too big to edit"); return false end
     local path = d.path
     if ask or not path then
-        local default = path or (self:base_dir() .. "/")
+        local default = path or d.was or (self:base_dir() .. "/")
         local answer = self.host.prompt("Save as:", default, {
-            history = self.hist.path, complete = "path", select = path ~= nil })
+            history = self.hist.path, complete = "path", select = (path or d.was) ~= nil })
         if not answer then self:message("Not saved"); return false end
         local p = self:resolve(answer)
         if not p or p:sub(-1) == "/" or fileio.basename(p) == "" then
             self:error("No file name given"); return false
         end
         local fs = fileio.fs
+        local open = self:find_doc(p)
+        if open and open ~= d then
+            self:error(self:doc_name(open) .. " is open too: close it first"); return false
+        end
         if p ~= d.path and fs.exists(p) then
             if fs.isDir and fs.isDir(p) then self:error("That is a directory: " .. p); return false end
             local a = self.host.ask(fileio.basename(p) .. " exists. Replace it?",
@@ -2611,7 +2615,7 @@ function Editor:save_doc(d, ask)
         crlf = d.crlf, trailing_nl = d.trailing_nl, backup = self.settings.backup })
     if not ok then self:error("Save failed: " .. tostring(info)); return false end
     local renamed = d.path ~= path
-    d.path = path
+    d.path, d.was = path, nil
     self.last_dir = fileio.dir_of(path)
     d.buf:mark_saved()
     self:drop_recovery(d)
@@ -2702,6 +2706,7 @@ end
 
 function Editor:drop_recovery(d)
     local f = d.recover_file
+    for _, x in ipairs(self.docs) do if x ~= d and x.recover_file == f then f = nil end end
     if f and fileio.fs.exists(f) then fileio.fs.delete(f) end
     d.recover_file, d.recovered_version = nil, nil
 end
@@ -2778,8 +2783,9 @@ function Editor:open_recovery(item)
     if item.path then
         local ex = self:find_doc(item.path)
         if ex then
-            -- open already: the copy replaces nothing; it opens beside it
-            d.path = nil
+            -- open already: the copy replaces nothing; it opens beside it,
+            -- and its next copy is not written over the other's
+            d.path, d.recover_key = nil, nil
         end
     end
     d.indent_spaces, d.indent_width = Editor.detect_indent(d.buf)
@@ -2798,6 +2804,7 @@ cmd("write_selection", "Write selection to a file...", function(ed)
     if not answer then return end
     local p = ed:resolve(answer)
     if not p or fileio.basename(p) == "" then ed:error("No file name given"); return end
+    if ed:find_doc(p) then ed:error(fileio.basename(p) .. " is open: close it first"); return end
     local fs = fileio.fs
     if fs.exists(p) then
         local a = ed.host.ask(fileio.basename(p) .. " exists. Replace it?", { { "y", "Yes" }, { "n", "No" } })

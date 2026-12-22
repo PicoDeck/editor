@@ -138,7 +138,7 @@ left out, and matches in `/system` start unticked.
 
 It will not rename or delete the card's top folders, anything in `/system`, or
 the editor's own folders. A search reads at most 2000 file names. A file that
-is open when it is deleted stays open, unsaved.
+is open when it is deleted stays open, unsaved: Ctrl+S asks where to put it.
 
 | Run | |
 |---|---|
@@ -151,7 +151,8 @@ Ctrl+Shift+P is for trying things out: it runs what is in the editor, saved or
 not, with Lua's own functions, `require` and a clock, and lists the output and
 the values returned. The rest of `picocalc` needs a real run. Esc stops a
 program that prints; one that loops without printing is ended with *Exit* in
-the system menu, and unsaved files are offered again at the next start.
+the system menu, and unsaved files are offered again at the next start. It does
+not start while unsaved work is too big to be copied for that (512 KB).
 
 F5 saves the files it runs. Unsaved work in other files is kept and comes back
 unsaved; undo history does not survive a run. A script on its own can only

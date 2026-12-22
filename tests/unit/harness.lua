@@ -141,6 +141,24 @@ function H.memfs(files)
         table.sort(out, function(x, y) return x.name < y.name end)
         return out
     end
+    -- FAT ignores case and keeps it: each call finds the spelling there is
+    local function spelled(p)
+        if type(p) ~= "string" or p == "/" or p == "" or fs.files[p] or fs.dirs[p] then return p end
+        local low = p:lower()
+        for _, t in ipairs({ fs.files, fs.dirs }) do
+            for f in pairs(t) do if f:lower() == low then return f end end
+        end
+        local dir, name = p:match("^(.*)/([^/]*)$")
+        return dir and spelled(dir) .. "/" .. name or p
+    end
+    for _, name in ipairs({ "mkdir", "exists", "isDir", "size", "open", "delete", "rename", "readFile",
+                            "deleteRecursive", "listDir" }) do
+        local f = fs[name]
+        fs[name] = function(p, q, ...)
+            if name == "rename" then q = spelled(q) end
+            return f(spelled(p), q, ...)
+        end
+    end
     return fs
 end
 
