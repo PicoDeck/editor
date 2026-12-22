@@ -15,6 +15,7 @@ local runner = require("runner")
 local Browser = require("browser")
 local outline = require("outline")
 local definition = require("definition")
+local replacer = require("replacer")
 
 local Editor = {}
 Editor.__index = Editor
@@ -1511,6 +1512,7 @@ local function expand(repl, caps, whole)
         return c
     end))
 end
+Editor.expand = expand
 
 cmd("replace", "Replace", function(ed)
     if not ed:can_edit() then return end
@@ -2139,50 +2141,57 @@ local BINARY_EXT = { png = true, jpg = true, jpeg = true, bmp = true, gif = true
 local GREP_FILE_LIMIT = 256 * 1024
 local GREP_MAX_FILES = 2000
 
-function Editor:grep(needle, dir, progress)
-    local fs = fileio.fs
-    local results = {}
-    local files, scanned = {}, 0
+-- Call fn(path, lines, doc) for each of those files; doc is the open one's.
+-- true from fn stops. Returns how many files were read, and "cancelled" or
+-- "partial" when that was not all, and how many were too big (those of a
+-- language only: any other big file is likely not text).
+function Editor:each_file(dir, progress, fn)
+    local files, scanned, big = {}, 0, 0
     local found, all = fileio.walk(dir, { max = GREP_MAX_FILES })
     for _, path in ipairs(found) do
         local name = fileio.basename(path)
         local ext = name:match("%.([%w]+)$")
         if not (ext and BINARY_EXT[ext:lower()]) and not name:match("~new$") and
-           not name:match("~$") and not name:match("^recover%-%x+%.txt$") then
+           not name:match("~$") and not name:match("^recover%-%x+%.txt$") and name ~= "replace-undo.txt" then
             files[#files + 1] = path
         end
     end
     for i, path in ipairs(files) do
-        if progress and progress(i, #files) then return results, scanned, false, "cancelled" end
+        if progress and progress(i, #files) then return scanned, "cancelled" end
         local open = self:find_doc(path)
-        local size = fs.size(path) or 0
-        if size <= GREP_FILE_LIMIT then
+        if (fileio.fs.size(path) or 0) > GREP_FILE_LIMIT then
+            if syntax.detect(path) ~= "text" or path:find("%.txt$") then big = big + 1 end
+        else
             local r = open and open.buf.lines and { lines = open.buf.lines } or fileio.load(path)
             -- a NUL in its first 2 KB: a binary file
-            local binary = false
-            if r then
-                local seen = 0
-                for k = 1, #r.lines do
-                    local l = r.lines[k]
-                    if l:find("%z") then binary = true; break end
-                    seen = seen + #l
-                    if seen > 2048 then break end
-                end
+            local seen = 0
+            for _, l in ipairs(r and r.lines or {}) do
+                if l:find("%z") then r = nil; break end
+                seen = seen + #l
+                if seen > 2048 then break end
             end
-            if r and not binary then
+            if r then
                 scanned = scanned + 1
-                for y, line in ipairs(r.lines) do
-                    local ms, me, err = self:find_in(line, needle, 1)
-                    if err then return results, scanned, false, "bad pattern" end
-                    if ms then
-                        results[#results + 1] = { path = path, y = y, s = ms, e = me, text = line }
-                        if #results >= 300 then return results, scanned, true end
-                    end
-                end
+                if fn(path, r.lines, open) then return scanned end
             end
         end
     end
-    return results, scanned, false, not all and "partial" or nil
+    return scanned, not all and "partial" or nil, big
+end
+
+function Editor:grep(needle, dir, progress)
+    local results, more, bad = {}, false, false
+    local scanned, why = self:each_file(dir, progress, function(path, lines)
+        for y, line in ipairs(lines) do
+            local ms, me, err = self:find_in(line, needle, 1)
+            if err then bad = true; return true end
+            if ms then
+                results[#results + 1] = { path = path, y = y, s = ms, e = me, text = line }
+                if #results >= 300 then more = true; return true end
+            end
+        end
+    end)
+    return results, scanned, more, bad and "bad pattern" or why
 end
 
 function Editor:show_grep()
@@ -2215,19 +2224,25 @@ function Editor:show_grep()
     self:place_cursor_row(self.rows // 3)
 end
 
+-- The folder to go through: the app's is offered, else the file's.
+local function ask_folder(ed)
+    local dir = ed.host.prompt("In folder:", replacer.default_dir(ed), {
+        history = ed.hist.path, complete = "path" })
+    if not dir then return nil end
+    dir = ed:resolve(dir) or "/"
+    if dir ~= "/" and dir:sub(-1) == "/" then dir = dir:sub(1, -2) end
+    if not fileio.fs.isDir(dir) then ed:error("No folder " .. dir); return nil end
+    return dir
+end
+
 cmd("grep", "Find in files...", function(ed)
     local sel = ed:selected_text()
     local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
     local needle = ed.host.prompt("Find in files:", default, {
         history = ed.hist.find, toggles = ed:search_toggles(), select = true })
     if not needle or needle == "" then return end
-    local dir = ed.host.prompt("In folder:", ed:base_dir(), {
-        history = ed.hist.path, complete = "path" })
+    local dir = ask_folder(ed)
     if not dir then return end
-    dir = ed:resolve(dir) or "/"
-    if dir ~= "/" and dir:sub(-1) == "/" then dir = dir:sub(1, -2) end
-    local fs = fileio.fs
-    if fs.isDir and not fs.isDir(dir) then ed:error("No folder " .. dir); return end
     push_hist(ed.hist.find, needle)
     ed.search.text = needle
     ed.state_dirty = true
@@ -2248,6 +2263,25 @@ end, { ro = true })
 cmd("grep_results", "Find in files: results again", function(ed) ed:show_grep() end, { ro = true })
 bind("grep", "C-S-f")
 bind("grep_results", "C-S-e")
+
+cmd("replace_files", "Replace in files...", function(ed)
+    local sel = ed:selected_text()
+    local default = (sel and not sel:find("\n")) and sel or ed.search.text or ""
+    local needle = ed.host.prompt("Replace in files:", default, {
+        history = ed.hist.find, toggles = ed:search_toggles(), select = true })
+    if not needle or needle == "" then return end
+    local repl = ed.host.prompt("With:", ed.search.repl or "", { history = ed.hist.replace })
+    if not repl then return end
+    local dir = ask_folder(ed)
+    if not dir then return end
+    push_hist(ed.hist.find, needle)
+    push_hist(ed.hist.replace, repl)
+    ed.search.text, ed.search.repl = needle, repl
+    ed.state_dirty = true
+    replacer.run(ed, needle, repl, dir)
+end, { ro = true })
+bind("replace_files", "C-S-r")
+cmd("replace_undo", "Undo the last replace in files", function(ed) replacer.undo(ed) end, { ro = true })
 
 -- ── Back and forward ──
 -- Commands that jump (go to line, find, the bracket, the ends, bookmarks,
@@ -2395,6 +2429,22 @@ function Editor:check_text(d)
         return false, line, msg
     end
     return nil
+end
+
+-- The syntax error that changing lines ({ { y, old } }) brought to a file with
+-- these lines now, as "name:line: message"; nil when there is none, or was
+-- one before. Like a save's check, not for the longest files.
+function Editor:check_change(path, lines, edits)
+    local key = syntax.detect(path, lines[1])
+    if key ~= "lua" and key ~= "json" or #lines > 3000 then return nil end
+    local d = { path = path, lang_key = key, buf = Buffer.new(lines) }
+    local okc, line, msg = self:check_text(d)
+    if okc ~= false then return nil end
+    local before = { table.unpack(lines) }
+    for _, c in ipairs(edits) do before[c.y] = c.old end
+    d.buf = Buffer.new(before)
+    if self:check_text(d) == false then return nil end
+    return fileio.basename(path) .. ":" .. line .. ": " .. msg
 end
 
 cmd("check", "Check syntax (Lua, JSON)", function(ed)
@@ -2981,7 +3031,7 @@ local SECTIONS = {
         "delete_to_end", "cut_to_eof", "join", "justify", "upper", "lower", "sort", "trim",
         "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "insert_code", "overwrite",
         "macro_record", "macro_play" } },
-    { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
+    { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "replace_files", "replace_undo", "clear_search",
         "functions", "definition", "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
         "prev_bookmark" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
@@ -3013,6 +3063,8 @@ local TIPS = {
     "Ctrl+Shift+L lists the functions; type to find one",
     "Ctrl+Shift+D goes where the name at the cursor is",
     "defined; on a require, to that file. Alt+Left: back",
+    "Ctrl+Shift+R replaces in files, after showing every",
+    "match; its undo is in this list",
     "Ctrl+T checks Lua or JSON; saving checks too",
     "F5 saves and runs; the files come back after it",
 }

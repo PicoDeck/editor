@@ -674,7 +674,7 @@ end
 
 local theme = View.theme
 local C_RIGHT_SEL = { 190, 200, 230 }
-local function list_row(left, right, selected, dim, width, header, dir)
+local function list_row(left, right, selected, dim, width, header, dir, mark)
     local chars, fgs, bgs = {}, {}, {}
     local bg = selected and theme.sel_bg or theme.bg
     local lfg = dim and theme.dim or theme.fg
@@ -690,6 +690,8 @@ local function list_row(left, right, selected, dim, width, header, dir)
         for i = 1, #s do n = n + 1; chars[n] = s:sub(i, i); fgs[n] = fg; bgs[n] = bg end
     end
     put(" " .. left, lfg)
+    -- a part of it in a colour of its own: { first, last, role }
+    for i = mark and mark[1] + 1 or 1, mark and math.min(mark[2] + 1, n) or 0 do fgs[i] = theme[mark[3]] end
     local pad = width - n - #right
     if pad > 0 then put(string.rep(" ", pad), lfg) end
     put(right, selected and C_RIGHT_SEL or theme.gutter_fg)
@@ -857,7 +859,7 @@ local function list(view)
         local text, typed = view:heading()
         local rows = { filter_row((typed and " Find: " or " ") .. text, typed, width) }
         for _, r in ipairs(vis) do
-            rows[#rows + 1] = list_row(r.left, r.right, r.selected, false, width, false, r.dir)
+            rows[#rows + 1] = list_row(r.left, r.right, r.selected, r.dim, width, false, r.dir, r.mark)
         end
         for i = #rows + 1, ROWS do rows[i] = "" end
         draw_rows(rows, total, view.top, shown)

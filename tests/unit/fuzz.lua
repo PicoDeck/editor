@@ -20,11 +20,20 @@ local function make(text)
         if math.random(4) == 1 then return false end      -- cancelled
         if label:find("Character code") then return "e9" end
         if label:find("folder") then return "/t" end
+        if label:find("With") then return ({ "", "yx", "\195\169" })[math.random(3)] end
         return "x"
     end
     local always = function(v) return setmetatable({}, { __index = function() return v end,
                                                         __len = function() return 1 end }) end
-    local host = H.host({ ask = always("n"), prompt = always(answer), pick = always(function() return 1 end) })
+    local function yes(q) return q:find("^Replace %d") and math.random(3) > 1 and "y" or "n" end
+    -- the replace list: a few ticks changed, then go
+    local function keys()
+        local out = {}
+        for i = 1, math.random(0, 5) do out[i] = ({ " ", "down", "tab", "a", "right" })[math.random(5)] end
+        out[#out + 1] = "enter"
+        return out
+    end
+    local host = H.host({ ask = always(yes), keys = always(keys), prompt = always(answer), pick = always(function() return 1 end) })
     local ed = Editor.new(host)
     ed:open_path("/t/a.lua")
     ed.doc.lang, ed.doc.lang_key = syntax.get("lua"), "lua"
@@ -38,7 +47,7 @@ local EDIT_KEYS = { {"char","a"}, {"char","b"}, {"char"," "}, {"char","{"}, {"ch
   {"C-c"}, {"C-tab"}, {"C-home"}, {"C-end"}, {"esc"}, {"C-a"}, {"pgdn"}, {"pgup"}, {"C-j"}, {"A-insert"},
   {"A-k"}, {"A-t"}, {"A-left"}, {"A-right"}, {"f8"}, {"f9"}, {"char","("}, {"char",")"},
   {"char","\""}, {"char","'"}, {"A-v"}, {"C-S-f"}, {"char","\195\169"}, {"char","\195\169"},
-  {"C-l"}, {"C-f"}, {"C-g"}, {"A-]"}, {"C-S-l"}, {"C-S-d"} }
+  {"C-l"}, {"C-f"}, {"C-g"}, {"A-]"}, {"C-S-l"}, {"C-S-d"}, {"C-S-r"} }
 
 local VIEW_KEYS = { {"char","a"}, {"char","("}, {"char",")"}, {"char"," "}, {"char","\t"}, {"char","\""},
   {"enter"}, {"bksp"}, {"del"}, {"C-k"}, {"C-u"}, {"left"}, {"right"}, {"up"}, {"down"}, {"home"}, {"end"},

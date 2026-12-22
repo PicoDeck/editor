@@ -510,3 +510,53 @@ def test_go_to_definition_opens_the_module_and_comes_back(simulator):
     _key(simulator, "esc")
     _quit(simulator)
     simulator.wait_for_exit(timeout=10)
+
+
+# ── Replace in files (Ctrl+Shift+R) ──────────────────────────────────────────
+
+def test_replace_in_files_on_the_card_and_undone_after_a_restart(simulator):
+    _write(simulator, "data/game/app.json", '{"id": "dev.game", "name": "Game"}')
+    _write(simulator, "data/game/main.lua", "speed(1)\nprint(speed)\n")
+    util = _card(simulator, "data/game/lib/util.lua")
+    util.parent.mkdir(parents=True, exist_ok=True)
+    util.write_bytes(b"-- speed\r\nreturn speed\nend_of speed")      # mixed line ends
+    main = _card(simulator, "data/game/main.lua")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/game/main.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "r", shift=True)
+    _type(simulator, "speed\nvelo\n")
+    _key(simulator, "enter")              # in the app's folder
+    time.sleep(0.4)
+    rows = [r.rstrip() for r in _rows(simulator)[:8]]
+    assert rows[0] == " speed -> velo"
+    assert rows[1].split() == ["[x]", "lib/util.lua", "3"]
+    assert rows[2] == "   [x] 1 -- speed"
+    assert rows[5].split() == ["[x]", "main.lua", "2"]
+    _key(simulator, "tab")
+    assert _rows(simulator)[2].rstrip() == "   [x] 1 -- velo"
+    _key(simulator, "down")
+    _type(simulator, " ")                 # not the first one
+    _key(simulator, "enter")
+    _key(simulator, "enter")              # Enter is No
+    assert "speed" in main.read_text()
+    _key(simulator, "enter")
+    _key(simulator, "y")
+    time.sleep(0.5)
+    assert main.read_text() == "velo(1)\nprint(velo)\n"
+    assert util.read_bytes() == b"-- speed\r\nreturn velo\nend_of velo"
+    assert _rows(simulator)[0].startswith("velo(1)")
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)
+
+    simulator.launch_app(APP, file="/data/game/main.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "p")
+    _type(simulator, "undo the last")
+    _key(simulator, "enter")
+    _key(simulator, "y")
+    time.sleep(0.4)
+    assert main.read_text() == "speed(1)\nprint(speed)\n"
+    assert util.read_bytes() == b"-- speed\r\nreturn speed\nend_of speed"
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)

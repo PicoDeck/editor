@@ -1766,6 +1766,160 @@ test("definition: Python and JavaScript", function()
     eq((defines({ ["/j/a.js"] = "const f = (q) => {\n  let z = q;\n  return |z;\n};" }, "/j/a.js")), "a.js:2:z = q;")
 end)
 
+-- ── Replace in files ──
+
+local function rf_files()
+    return { ["/p/app.json"] = "{}", ["/p/main.lua"] = "foo(1)\nlocal a = foo + food\n",
+        ["/p/lib/util.lua"] = "-- foo\r\nreturn foo, foo\r\nend_\nlast foo", ["/p/pic.png"] = "foo",
+        ["/q/x.lua"] = "foo\n" }
+end
+local function rf(files, open, script)
+    files["/data/editor/x"] = ""
+    local ed, fs, host = make(nil, script, files)
+    host.data_dir = function() return "/data/editor" end
+    for _, p in ipairs(open) do ok(ed:open_path(p), p) end
+    return ed, fs, host
+end
+
+test("replace in files: shows every match, writes only when confirmed", function()
+    local asked, left
+    local ed, fs = rf(rf_files(), { "/q/x.lua" }, { prompt = { "foo", "bar", "/p" },
+        ask = { function(q, c) asked = { q, c[1][1] }; return "n" end },
+        keys = { function(v)
+            left = {}
+            for i, r in ipairs(v:visible(22)) do left[i] = r.left .. "|" .. r.right end
+            eq(v.title, "Replace 7 of 7"); eq((v:heading()), "foo -> bar")
+            return { "enter", "esc" }
+        end } })
+    ed:key("C-S-r")
+    lines(left, { "[x] lib/util.lua|4", "  [x] 1 -- foo|", "  [x] 2 return foo, foo|", "  [x] 2 return foo, foo|",
+        "  [x] 4 last foo|", "[x] main.lua|3", "  [x] 1 foo(1)|", "  [x] 2 local a = foo + food|",
+        "  [x] 2 local a = foo + food|" })
+    lines(asked, { "Replace 7 in 2 files?", "n" })
+    eq(ed.msg, "Nothing replaced"); eq(fs.files["/p/main.lua"], "foo(1)\nlocal a = foo + food\n")
+end)
+
+test("replace in files: only the ticked ones, every other byte as it was", function()
+    local before = rf_files()
+    local ed, fs = rf(rf_files(), { "/q/x.lua" }, { prompt = { "foo", "quux", "/p" }, ask = { "y", "y" },
+        keys = { { "down", "down", " ", "end", " ", "enter" } } })
+    ed:key("C-S-r")
+    eq(fs.files["/p/lib/util.lua"], "-- quux\r\nreturn foo, quux\r\nend_\nlast quux")
+    eq(fs.files["/p/main.lua"], "quux(1)\nlocal a = quux + food\n")
+    eq(fs.files["/p/pic.png"], "foo"); eq(fs.files["/q/x.lua"], "foo\n")
+    eq(ed.msg, "Replaced 5 in 2 files (undo: Ctrl+P)")
+    ed:run("replace_undo")
+    for p, text in pairs(before) do eq(fs.files[p], text, p) end
+    eq(ed.msg, "Undone in 2 files")
+    ed:run("replace_undo"); eq(ed.msg, "No replace in files to undo")
+end)
+
+test("replace in files: open files change in the editor", function()
+    local ed, fs = rf(rf_files(), { "/p/lib/util.lua", "/p/main.lua" }, { prompt = { "foo", "bar", "/p" },
+        ask = { "y", "y" }, keys = { { "enter" } } })
+    ed:type("x")                                    -- main.lua: unsaved work
+    ed.docs[1].cy, ed.docs[1].cx = 4, 9
+    ed:key("C-S-r")
+    eq(fs.files["/p/main.lua"], "foo(1)\nlocal a = foo + food\n", "not saved for the user")
+    eq(ed.doc.buf:line(1), "xbar(1)"); ok(ed.doc.buf:modified())
+    ok(not ed.docs[1].buf:modified(), "saved: it had nothing unsaved")
+    ok(fs.files["/p/lib/util.lua"]:find("last bar", 1, true))
+    ok(ed.msg:find("1 not saved yet"), ed.msg)
+    ed:key("C-z"); eq(ed.doc.buf:line(1), "xfoo(1)"); eq(ed.doc.buf:line(2), "local a = foo + food")
+    ed:key("C-y"); eq(ed.doc.buf:line(1), "xbar(1)")
+    ed:run("replace_undo")
+    eq(ed.doc.buf:line(1), "xfoo(1)"); ok(fs.files["/p/lib/util.lua"]:find("last foo", 1, true))
+end)
+
+test("replace in files: a line changed since is not undone", function()
+    local ed, fs = rf(rf_files(), { "/q/x.lua" }, { prompt = { "foo", "bar", "/p" }, ask = { "y", "y" },
+        keys = { { "enter" } } })
+    ed:key("C-S-r")
+    fs.files["/p/main.lua"] = "bar(2)\nlocal a = bar + bard\n"
+    ed:run("replace_undo")
+    eq(fs.files["/p/main.lua"], "bar(2)\nlocal a = foo + food\n")
+    eq(ed.msg, "Undone in 2 files; 1 line changed since")
+end)
+
+test("replace in files: patterns, whole words, deleting", function()
+    local function run(needle, repl, set, text)
+        local files = { ["/p/app.json"] = "{}", ["/p/main.lua"] = text }
+        local ed, fs = rf(files, {}, { prompt = { needle, repl, "/p" }, ask = { "y" }, keys = { { "enter" } } })
+        for k, v in pairs(set) do ed.search[k] = v end
+        ed:key("C-S-r")
+        return fs.files["/p/main.lua"], ed.msg
+    end
+    eq(run("(%w+)=(%w+)", "%2=%1", { pattern = true }, "a=b c=d\n"), "b=a d=c\n")
+    eq(run("^%s+", "", { pattern = true }, "  x  y\n"), "x  y\n")
+    eq(run("foo", "%1", {}, "Foo food\n"), "%1 %1d\n")
+    eq(run("foo", "bar", { word = true, case = true }, "Foo food foo\n"), "Foo food bar\n")
+    eq(run("foo", "aafoo", {}, "foofoo\n"), "aafooaafoo\n")
+    local text, msg = run("(", "x", { pattern = true }, "a(\n")
+    eq(text, "a(\n"); eq(msg, "Bad pattern: (")
+    text, msg = run("end", "en", {}, "do end\n")
+    eq(text, "do en\n"); ok(msg:find("^Replaced 1 in 1 file, but main.lua:"), msg)
+    text, msg = run("same", "same", {}, "same\n")
+    eq(msg, "Nothing to replace under /p")
+end)
+
+test("replace in files: too many, too big, view only, and the system's", function()
+    local files = rf_files()
+    files["/p/big.lua"] = ("foo\n"):rep(70000)
+    local ed, fs = rf(files, { "/p/main.lua" }, { prompt = { "foo", "bar", "/p", "x", "y", "/p", "foo", "bar", "/" },
+        keys = { function(v)
+            eq((v:footer()), "2 files left out: too big or view only"); eq(v.total, 4)
+            v:key("char", "a"); v:key("enter"); eq((v:footer()), "Nothing is ticked")
+            return {}
+        end, function(v)
+            for _, g in ipairs(v.groups) do
+                if g.name:find("^/system") or g.name:find("^/data/editor") then eq(g.on, 0, g.name)
+                else eq(g.on, #g.matches, g.name) end
+            end
+            return {}
+        end } })
+    ed.doc.view_only = true
+    ed:key("C-S-r")
+    fs.files["/p/many.txt"] = ("x\n"):rep(1001)
+    ed:key("C-S-r"); eq(ed.msg, "Over 1000 matches: narrow it down")
+    fs.files["/system/config.json"] = "foo"; fs.files["/data/editor/state.txt"] = "foo"
+    ed:key("C-S-r"); eq(fs.files["/system/config.json"], "foo")
+end)
+
+test("replace in files: nothing is written without the undo note, or past a failed write", function()
+    local ed, fs = rf(rf_files(), {}, { prompt = { "foo", "bar", "/p", "foo", "bar", "/p" }, ask = { "y", "y", "y" },
+        keys = { { "enter" }, { "enter" } } })
+    local open = fs.open
+    fs.open = function(p, m) if m == "w" and p:find("undo") then return nil, "full" end; return open(p, m) end
+    ed:key("C-S-r")
+    ok(ed.msg:find("^Nothing replaced")); eq(fs.files["/p/lib/util.lua"], rf_files()["/p/lib/util.lua"])
+    fs.open = function(p, m) if m == "w" and p:find("main") then return nil, "full" end; return open(p, m) end
+    ed:key("C-S-r")
+    eq(ed.msg, "Stopped at main.lua: full"); eq(fs.files["/p/main.lua"], rf_files()["/p/main.lua"])
+    ok(fs.files["/p/lib/util.lua"]:find("bar"))
+    fs.open = open
+    ed:run("replace_undo")
+    eq(fs.files["/p/lib/util.lua"], rf_files()["/p/lib/util.lua"]); eq(ed.msg, "Undone in 1 file")
+end)
+
+test("replace in files: the list's keys, the preview, long lines", function()
+    local long = ("abc "):rep(30) .. "foo tail"
+    local ed = rf({ ["/p/app.json"] = "{}", ["/p/a.lua"] = "foo\n\tfoo\n", ["/p/b.lua"] = long }, {},
+        { prompt = { "foo", "NEW", "/p" }, keys = { function(v)
+            v:key("right"); eq(v.sel, 4); v:key("left"); eq(v.sel, 1)
+            v:key("char", " "); eq(v.title, "Replace 1 of 3"); eq(v:visible(22)[1].left, "[ ] a.lua")
+            v:key("down"); v:key("char", " "); eq(v.sel, 3); eq(v:visible(22)[1].left, "[-] a.lua")
+            eq(v:visible(22)[1].right, "1/2"); eq(v:visible(22)[3].left, "  [ ] 2 foo")
+            v:key("char", "a"); eq(v.on, 3); v:key("char", "a"); eq(v.on, 0)
+            v:key("tab")
+            local r = v:visible(22)[5]
+            eq(r.left:sub(r.mark[1], r.mark[2]), "NEW"); ok(r.mark[2] <= 50, r.mark[2])
+            v:key("tab"); r = v:visible(22)[5]
+            eq(r.left:sub(r.mark[1], r.mark[2]), "foo")
+            return {}
+        end } })
+    ed:key("C-S-r")
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).

@@ -17,6 +17,9 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - A list of the file's functions (Ctrl+Shift+L), opened on the one you are in.
   Typing narrows it. Markdown headings, INI and YAML sections, Makefile targets
   and CSS rules are listed the same way.
+- Replace in files (Ctrl+Shift+R): lists every match under a folder first, and
+  writes only the ones left ticked, after asking. The last one can be undone,
+  also after running the program or restarting the editor.
 - Go to definition (Ctrl+Shift+D): from a name to the function, variable or
   parameter it stands for, in this file or another of the project, and from a
   `require` or `#include` to the file. Alt+Left comes back.
@@ -99,6 +102,7 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
 | Ctrl+Shift+F | Find in files under a folder (open files as they are in the editor); Enter opens a match at its line |
 | Ctrl+Shift+E | The find-in-files results again |
+| Ctrl+Shift+R | Replace in files (below) |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
 | Ctrl+Shift+L, Alt+F | List the functions (headings, sections, targets, rules); type to narrow, Enter goes there |
 | Ctrl+Shift+D, Alt+O | Go to the definition of the name at the cursor, or the file a `require` or `#include` names |
@@ -107,6 +111,20 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |
+
+| In the replace list | |
+|---|---|
+| Space | Tick or untick the match, or all of a file on its row |
+| A | Tick or untick everything |
+| Tab | Show the lines as they are, or as they will be |
+| Left / Right | Previous / next file |
+| Enter | Replace what is ticked, after asking |
+| Esc | Leave everything as it is |
+
+An open file changes in the editor, and is saved unless it had unsaved changes
+already. *Undo the last replace in files* (Ctrl+P) puts the lines back that
+have not been edited since. Files over 256 KB, binary and hidden files are
+left out, and matches in `/system` start unticked.
 
 | In the browser | |
 |---|---|
