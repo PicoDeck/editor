@@ -6,3 +6,4 @@ textutil.lua
 syntax.lua
 view.lua
 fileio.lua
+runner.lua

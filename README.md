@@ -32,6 +32,10 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - Unsaved work is copied to the card after 8 s without a key, and offered
   back at the next start if the editor did not close normally (a flat
   battery, Exit App from the system menu)
+- Runs what you are editing (F5): the app folder the file is in (the nearest
+  one above it with `app.json` and `main.lua`), else the file itself as a
+  script. When it ends, the editor comes back with the same files open, on the
+  line of the error if there was one.
 - Each file keeps its own indentation: tabs, or spaces and how many
 - Files too big to load (over 1 MB, or more than memory allows) open
   read-only, a screen at a time
@@ -54,7 +58,7 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+Shift+S, Alt+S | Save as |
 | Ctrl+O | Open a file |
 | Ctrl+N | New file |
-| Ctrl+E, F5 | Switch between open and recent files |
+| Ctrl+E | Switch between open and recent files |
 | Alt+. / Alt+, | Next / previous open file |
 | Ctrl+Q | Close the file (the editor quits after the last one) |
 | Alt+Q | Quit, asking about each unsaved file |
@@ -91,6 +95,17 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |
+
+| Run | |
+|---|---|
+| F5 | Save and run the app folder, or the script |
+| Ctrl+F5 | Run this file only, as a script |
+
+F5 saves the files it runs. Unsaved work in other files is kept and comes back
+unsaved; undo history does not survive a run. A script on its own can only
+`require` files beside it, and `print` goes to the USB serial log. If you made
+another app the default for `.lua` files, F5 asks: choose Run script. (The
+firmware also asks once after the editor is first installed.)
 
 | View and moving | |
 |---|---|

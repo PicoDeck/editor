@@ -11,6 +11,7 @@ local tu     = require("textutil")
 local Buffer = require("buffer")
 local syntax = require("syntax")
 local fileio = require("fileio")
+local runner = require("runner")
 
 local Editor = {}
 Editor.__index = Editor
@@ -2287,10 +2288,21 @@ bind("forward", "A-right")
 
 -- ── Syntax check ──
 -- Lua is compiled (load() does not run it); JSON goes through the host's
--- decoder. Returns true, false + line + message, or nil (no checker).
+-- decoder. Returns true, false + line + message, or nil (no checker). The
+-- answer is kept until the text changes: a run checks what a save just did.
 
 function Editor:check(d)
     d = d or self.doc
+    local c = d.checked
+    if not c or c.version ~= d.buf.version or c.lang ~= d.lang_key then
+        c = { version = d.buf.version, lang = d.lang_key }
+        c.ok, c.line, c.msg = self:check_text(d)
+        d.checked = c
+    end
+    return c.ok, c.line, c.msg
+end
+
+function Editor:check_text(d)
     if d.readonly or not d.buf.lines then return nil end
     if d.lang_key == "lua" then
         local text = d.buf:concat("\n")
@@ -2326,6 +2338,14 @@ cmd("check", "Check syntax (Lua, JSON)", function(ed)
     ed:error("Line " .. line .. ": " .. msg)
 end, { ro = true })
 bind("check", "C-t")
+
+-- ── Run ──
+
+cmd("run", "Run (the app folder, or this file)", function(ed) runner.run(ed) end, { ro = true })
+cmd("run_file", "Run this file only", function(ed) runner.run(ed, true) end, { ro = true })
+cmd("run_error", "Go to the last run's error", function(ed) runner.show_error(ed) end, { ro = true })
+bind("run", "f5")
+bind("run_file", "C-f5")
 
 -- ── Files ──
 
@@ -2732,7 +2752,7 @@ cmd("switch", "Switch file (open and recent)", function(ed)
     local it = items[i]
     if it.doc then ed:switch_to(it.doc) else ed:open_path(it.path) end
 end, { ro = true })
-bind("switch", "C-e", "f5")
+bind("switch", "C-e")
 
 local function cycle(ed, dir)
     local n = #ed.docs
@@ -2880,6 +2900,7 @@ bind("escape", "esc")
 local SECTIONS = {
     { "File", { "save", "save_as", "write_selection", "open", "open_path", "switch", "new",
         "next_file", "prev_file", "close", "revert", "insert_file", "info", "quit" } },
+    { "Run", { "run", "run_file", "run_error", "check" } },
     { "Edit", { "undo", "redo", "cut", "copy", "paste", "mark", "select_all",
         "select_line", "duplicate", "move_up", "move_down", "comment",
         "indent", "unindent", "delete_word_left", "delete_word_right",
@@ -2888,7 +2909,7 @@ local SECTIONS = {
         "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
         "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
-        "prev_bookmark", "check" } },
+        "prev_bookmark" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
         "tab_width", "toggle_spaces", "toggle_autoindent", "toggle_auto_pair",
@@ -2913,6 +2934,7 @@ local TIPS = {
     "F8 records keys, F9 plays them back",
     "Alt+Left / Alt+Right: back and forward after jumps",
     "Ctrl+T checks Lua or JSON; saving checks too",
+    "F5 saves and runs; the files come back after it",
 }
 
 function Editor:palette_items()
@@ -2960,7 +2982,8 @@ end
 local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true,
     match_bracket = true, top = true, bottom = true, next_bookmark = true,
     prev_bookmark = true, switch = true, next_file = true, prev_file = true,
-    open = true, open_path = true, grep = true, grep_results = true, check = true }
+    open = true, open_path = true, grep = true, grep_results = true, check = true,
+    run_error = true }
 
 function Editor:run(id)
     local c = CMDS[id]

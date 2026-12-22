@@ -1126,6 +1126,141 @@ test("macro playback through a host key queue merges its undo steps", function()
     lines(buf_lines(ed), { "xab" })
 end)
 
+-- ── Running ──
+
+local runner = require("runner")
+
+-- An editor over files, with a host.run that notes what it was given.
+local function run_ed(files, open, script)
+    files["/data/editor/x"] = ""
+    local ed, fs, host = make(nil, script, files)
+    host.run = function(target, session)
+        host.ran, host.session = target, session
+        return false, "test"
+    end
+    for _, p in ipairs(open) do ok(ed:open_path(p), p) end
+    return ed, fs, host
+end
+local function app_files()
+    return { ["/p/app.json"] = "{}", ["/p/main.lua"] = "local a = 1\n",
+             ["/p/lib/util.lua"] = "return {}\n", ["/q/one.lua"] = "local b = 2\n",
+             ["/q/two.lua"] = "local c = 3\n", ["/q/notes.md"] = "hi\n" }
+end
+
+test("run: an app folder from any file in it, else the script", function()
+    local ed, _, host = run_ed(app_files(), { "/p/lib/util.lua" })
+    ed:key("f5"); eq(host.ran, "/p")
+    ed:key("C-f5"); eq(host.ran, "/p/lib/util.lua")
+    ed:open_path("/q/one.lua")
+    ed:key("f5"); eq(host.ran, "/q/one.lua")
+    eq(ed.msg, "Cannot run: test")
+    host.ran = nil
+    ed:open_path("/q/notes.md")
+    ed:key("f5"); eq(host.ran, nil); ok(ed.msg_err)
+end)
+
+test("run: app.json with nothing to run is not an app folder", function()
+    local ed, _, host = run_ed({ ["/p/app.json"] = "{}", ["/p/x.lua"] = "" }, { "/p/x.lua" })
+    ed:key("f5"); eq(host.ran, "/p/x.lua")
+end)
+
+test("run: saves what it uses, keeps the rest unsaved, and all come back", function()
+    local ed, fs, host = run_ed(app_files(), { "/q/one.lua", "/p/main.lua", "/p/lib/util.lua" })
+    ed:type("--u ")                                      -- util.lua: used
+    ed:switch_to(ed:find_doc("/q/one.lua")); ed:type("--o ")   -- not used
+    ed:new_file(); ed:type("scratch")
+    ed:switch_to(ed:find_doc("/p/main.lua"))
+    ed.doc.cx = 7
+    ed.doc.buf:toggle_mark(1)
+    ed:key("f5")
+    eq(host.ran, "/p")
+    eq(fs.files["/p/lib/util.lua"], "--u return {}\n")
+    eq(fs.files["/q/one.lua"], "local b = 2\n", "a file the run does not use")
+
+    local ed2 = Editor.new(H.host({}))
+    ed2:new_file()
+    ok(runner.finish(ed2, host.session, nil))
+    eq(#ed2.docs, 4)
+    eq(ed2.doc.path, "/p/main.lua")
+    eq(ed2.doc.cx, 7)
+    ok(ed2.doc.buf:is_marked(1), "bookmark")
+    local one = ed2:find_doc("/q/one.lua")
+    ok(one.buf:modified()); eq(one.buf:line(1), "--o local b = 2")
+    eq(ed2.docs[4].path, nil); eq(ed2.docs[4].buf:line(1), "scratch")
+    eq(ed2.msg, "Back from p")
+end)
+
+test("run: a syntax error stops it, at the line", function()
+    local files = app_files()
+    files["/p/main.lua"] = "local a = 1\nlocal = 2\n"
+    local ed, _, host = run_ed(files, { "/p/main.lua" })
+    ed:key("f5")
+    eq(host.ran, nil); eq(ed.doc.cy, 2); ok(ed.msg:find("^Not run: line 2"), ed.msg)
+end)
+
+test("run: stops when a file cannot be saved or kept", function()
+    local ed, fs, host = run_ed(app_files(), { "/p/main.lua" })
+    ed:type("x = 1 ")
+    fs.fail_write = "main.lua"
+    ed:key("f5"); eq(host.ran, nil); ok(ed.msg_err)
+    fs.fail_write = "recover-"
+    ed:new_file(); ed:type("scratch"); ed:switch_to(ed.docs[1])
+    ed:key("f5"); eq(host.ran, nil); eq(ed.msg, "Save Untitled first: it cannot be kept")
+end)
+
+test("run: an untitled file is saved first", function()
+    local ed, fs, host = run_ed(app_files(), {}, { prompt = { false, "/q/new.lua" } })
+    ed:type("x = 1")
+    ed:key("f5"); eq(host.ran, nil)
+    ed:key("f5"); eq(host.ran, "/q/new.lua"); eq(fs.files["/q/new.lua"], "x = 1\n")
+end)
+
+local function entry(msg, kind)
+    return "--- " .. (kind or "LUA ERROR") .. " [My [x] App] ---\nRuntime error:\n" .. msg ..
+        "\nHeap: free=5668K largest=5198K frag=9%\n\n"
+end
+
+test("run: back at the error's line, in a file that was not open", function()
+    local ed, _, host = run_ed(app_files(), { "/p/main.lua" })
+    ed:key("f5")
+    local ed2 = Editor.new(H.host({})); ed2:new_file()
+    runner.finish(ed2, host.session, entry("/p/main.lua:9: old") .. entry("/p/lib/util.lua:1: attempt to: x"))
+    eq(ed2.doc.path, "/p/lib/util.lua"); eq(ed2.doc.cy, 1)
+    eq(ed2.msg, "attempt to: x"); ok(ed2.msg_err)
+    ed2:switch_to(ed2:find_doc("/p/main.lua"))
+    ed2:run("run_error"); eq(ed2.doc.path, "/p/lib/util.lua")
+end)
+
+test("run: an error with no place, or in a file that is gone, is shown", function()
+    for _, m in ipairs({ "not enough memory", "/p/gone.lua:3: boom" }) do
+        local ed, _, host = run_ed(app_files(), { "/p/main.lua" })
+        ed:key("f5")
+        local ed2 = Editor.new(H.host({})); ed2:new_file()
+        runner.finish(ed2, host.session, entry(m, "APP FAILED"))
+        eq(ed2.doc.path, "/p/main.lua"); eq(ed2.msg, m)
+    end
+end)
+
+test("run: a path Lua cut short is found again", function()
+    local dir = "/data/net.picodeck.editor/projects/a_long_name/game"
+    local path = dir .. "/lib/things/player.lua"
+    fileio.fs = H.memfs({ [path] = "", [dir .. "/main.lua"] = "" })
+    for _, p in ipairs({ path, dir .. "/main.lua" }) do
+        local f = load("error('x')", "@" .. p)
+        local _, err = pcall(f)
+        local short = err:match("^(.-):1: x$")
+        eq(runner.full_path(short, dir), p)
+    end
+    eq(runner.full_path("...ects/a_long_name/game/none.lua", dir), nil)
+    eq(runner.full_path("/none.lua", dir), nil)
+end)
+
+test("run: text that is no session restores nothing", function()
+    local ed = make("x\n")
+    eq(runner.finish(ed, "junk\n", nil), false)
+    eq(runner.finish(ed, nil, nil), false)
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).

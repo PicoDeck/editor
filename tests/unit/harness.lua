@@ -58,7 +58,7 @@ function H.memfs(files)
     function fs.mkdir(p) fs.dirs[p] = true; add_dirs(p); return true end
     function fs.exists(p) return fs.files[p] ~= nil or fs.dirs[p] ~= nil end
     function fs.isDir(p) return fs.dirs[p] ~= nil end
-    function fs.size(p) return fs.files[p] and #fs.files[p] or nil end
+    function fs.size(p) return fs.files[p] and #fs.files[p] or -1 end
     function fs.open(p, mode)
         mode = mode or "r"
         if mode:find("w") then

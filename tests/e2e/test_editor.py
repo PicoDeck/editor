@@ -303,3 +303,103 @@ def test_the_manifest_opens_text_files():
     from conftest import REPO
     opens = json.loads((REPO / "app.json").read_text())["opens"]
     assert {"txt", "md", "json", "csv", "log", "ini", "cfg", "lua"} <= set(opens)
+
+
+# ── Running (F5) ─────────────────────────────────────────────────────────────
+# A real trip: sys.open ends the editor, runs the target and starts the editor
+# again, which reopens its files.
+
+LOOP = """picocalc.sys.log("RAN " .. APP_ID)
+while true do
+    picocalc.input.update()
+    if picocalc.input.getButtonsPressed() & picocalc.input.BTN_ESC ~= 0 then return end
+    picocalc.sys.sleep(10)
+end
+"""
+
+
+def _write(sim, rel, text):
+    path = _card(sim, rel)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _lua_default(sim, app):
+    """The card's choice of app for .lua files ("" for Run script), with both
+    apps seen: a new one makes the firmware ask once."""
+    import json
+    from conftest import APP_ID
+    _write(sim, "system/file-types.json", json.dumps(
+        {"lua": {"default": app, "seen": ["builtin:run-script", APP_ID]}}))
+
+
+def _wait_rows(sim, check, timeout=6):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            rows = _rows(sim)
+            if check(rows):
+                return rows
+        except RuntimeError:      # no terminal while the script runs
+            pass
+    raise AssertionError("the editor did not come back")
+
+
+def test_run_a_script_and_come_back_to_the_same_files(simulator):
+    _write(simulator, "data/p/hello.lua", LOOP)
+    _write(simulator, "data/q/other.txt", "other\n")
+    stage(simulator)
+    _lua_default(simulator, "")
+    simulator.launch_app(APP, file="/data/q/other.txt")
+    time.sleep(0.8)
+    _type(simulator, "unsaved ")
+    _key(simulator, "f5")                  # not Lua: refused, nothing lost
+    assert _rows(simulator)[0] == "unsaved other"
+    assert _card(simulator, "data/q/other.txt").read_text() == "other\n"
+    simulator.exit_app()
+    simulator.wait_for_exit(timeout=10)
+
+    simulator.launch_app(APP, file="/data/p/hello.lua")
+    time.sleep(0.8)
+    _type(simulator, "x=1 ")
+    _key(simulator, "f5")
+    simulator.wait_for_log("RAN script.hello", timeout=6)
+    assert _card(simulator, "data/p/hello.lua").read_text().startswith("x=1 picocalc")
+    simulator.keypress("esc")
+    _wait_rows(simulator, lambda r: r[0].startswith("x=1 picocalc"))
+    assert not _card(simulator, DATA + "/session.txt").exists()
+    _quit(simulator)
+
+
+def test_run_an_app_folder_and_come_back_at_the_error(simulator):
+    _write(simulator, "data/game/app.json", '{"id": "dev.game", "name": "Game"}')
+    _write(simulator, "data/game/main.lua", 'require("lib.util").go()\n')
+    _write(simulator, "data/game/lib/util.lua",
+           "local M = {}\nfunction M.go()\n    return M.a.b\nend\nreturn M\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/game/main.lua")
+    time.sleep(0.8)
+    _key(simulator, "f5")
+    _wait_rows(simulator, lambda r: r[0].startswith("local M"))
+    _type(simulator, "--here")             # the cursor is on the error's line
+    assert _rows(simulator)[2].startswith("--here")
+    simulator.exit_app()
+    simulator.wait_for_exit(timeout=10)
+
+
+def test_run_asks_when_the_editor_is_the_default_for_lua(simulator):
+    from conftest import APP_ID
+    _write(simulator, "data/p/hello.lua", LOOP)
+    stage(simulator)
+    _lua_default(simulator, APP_ID)
+    simulator.launch_app(APP, file="/data/p/hello.lua")
+    time.sleep(0.8)
+    _key(simulator, "f5")
+    simulator.wait_for_log(r"\[OPEN\] list \.lua", timeout=6)
+    simulator.keypress("down")
+    time.sleep(0.2)
+    simulator.keypress("enter")
+    simulator.wait_for_log("RAN script.hello", timeout=6)
+    simulator.keypress("esc")
+    _wait_rows(simulator, lambda r: r[0].startswith("picocalc"))
+    _quit(simulator)

@@ -24,6 +24,7 @@ end
 local Editor = require("editor")
 local View   = require("view")
 local fileio = require("fileio")
+local runner = require("runner")
 local tu     = require("textutil")
 
 fileio.fs = fs
@@ -914,9 +915,9 @@ end
 local function write_file(path, data)
     local f = fs.open(path, "w")
     if not f then return false end
-    fs.write(f, data)
+    local ok = fs.write(f, data) == #data
     fs.close(f)
-    return true
+    return ok
 end
 
 local last_state_save = nil
@@ -929,11 +930,12 @@ local function save_state(force)
     write_file(STATE_PATH, ed:state_text())
 end
 
-local function save_clip()
+-- limit: a bigger clipboard is not kept (a run keeps more, to give it back).
+local function save_clip(limit)
     if not ed.clip_dirty then return end
     ed.clip_dirty = false
     local text = ed.clip.text or ""
-    if #text > 64 * 1024 then
+    if #text > (limit or 64 * 1024) then
         -- too big to keep: the old one must not come back either
         if fs.exists(CLIP_PATH) then fs.delete(CLIP_PATH) end
         return
@@ -946,6 +948,67 @@ local function load_clip()
     if not data then return end
     local kind, text = data:match("^(%a+)\n(.*)$")
     if kind then ed.clip = { text = text, linewise = kind == "lines" } end
+end
+
+-- ── Running ──
+-- sys.open ends the editor, runs the script or app folder, and starts the
+-- editor again with APP_RETURNED. The session waits in session.txt, after a
+-- line with the error log's length, so what the run added to it is known.
+
+local SESSION_PATH = fs.appPath("session.txt")
+local ERROR_LOG = "/system/error.log"
+local RUN_SCRIPT = "builtin:run-script"
+
+-- Its size; 0 when there is none yet (fs.size gives -1).
+local function error_log_size() return math.max(0, fs.size(ERROR_LOG) or 0) end
+
+-- Is some app, not the firmware's Run script, the default for .lua files
+-- (this editor, say)? Then the "Open with..." list is asked for: without it
+-- F5 would open the file in that app.
+local function lua_opens_elsewhere()
+    local text = pc.json and read_file("/system/file-types.json")
+    if not text then return false end
+    local ok, types = pcall(pc.json.decode, text)
+    local lua = ok and type(types) == "table" and types.lua
+    local app = type(lua) == "table" and lua.default
+    return type(app) == "string" and app ~= "" and app ~= RUN_SCRIPT
+end
+
+-- Does not return when it runs; else false and why not.
+function host.run(target, session)
+    if not sys.open then return false, "needs firmware 0.7.0" end
+    if not write_file(SESSION_PATH, "errors " .. error_log_size() .. "\n" .. session) then
+        return false, "the card is full?"
+    end
+    save_state(true)
+    save_clip(1024 * 1024)
+    local ask = not fs.isDir(target) and lua_opens_elsewhere()
+    local _, why = sys.open(target, { ask = ask })
+    fs.delete(SESSION_PATH)
+    input.clearState()
+    return false, why
+end
+
+-- Back from a run. False when there is no session to go back to.
+local function return_from_run()
+    local text = read_file(SESSION_PATH)
+    if not text then return false end
+    fs.delete(SESSION_PATH)      -- first: a session that fails is not tried again
+    local was, session = text:match("^errors (%d+)\n(.*)$")
+    if not was then return false end
+    was = tonumber(was)
+    local size, log = error_log_size(), nil
+    if size < was then was = 0 end     -- the firmware emptied it: it was full
+    if size > was then
+        local f = fs.open(ERROR_LOG, "r")
+        if f then
+            fs.seek(f, was)
+            log = fs.read(f, 4096)
+            fs.close(f)
+        end
+    end
+    ed:new_file()        -- a header to draw while the files load
+    return runner.finish(ed, session, log)
 end
 
 -- Modified documents to <path>.save (or the data dir) when the app fails.
@@ -1040,7 +1103,9 @@ local function main()
         sys.exit()
     end)
 
-    if APP_FILE then
+    if APP_RETURNED and return_from_run() then
+        -- the files are open again
+    elseif APP_FILE then
         -- opened with a file (the File Manager, sys.open): straight to it.
         -- The empty document gives a recovery question a header to draw.
         ed:new_file()
