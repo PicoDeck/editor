@@ -95,9 +95,23 @@ function H.memfs(files)
         return true
     end
     function fs.rename(a, b)
-        if not fs.files[a] or fs.files[b] then return false, "rename failed" end
+        if fs.exists(b) or not fs.exists(a) then return false, "rename failed" end
+        if fs.dirs[a] then      -- a folder moves with what is in it
+            for _, t in ipairs({ fs.files, fs.dirs }) do
+                local move = {}
+                for f in pairs(t) do if f == a or f:sub(1, #a + 1) == a .. "/" then move[#move + 1] = f end end
+                for _, f in ipairs(move) do t[b .. f:sub(#a + 1)] = t[f]; t[f] = nil end
+            end
+            return true
+        end
         fs.files[b] = fs.files[a]
         fs.files[a] = nil
+        return true
+    end
+    function fs.deleteRecursive(p)
+        for _, t in ipairs({ fs.files, fs.dirs }) do
+            for f in pairs(t) do if f == p or f:sub(1, #p + 1) == p .. "/" then t[f] = nil end end
+        end
         return true
     end
     function fs.listDir(p)
@@ -150,6 +164,20 @@ function H.host(script)
     function host.ask(q, choices) return take("ask", q, choices) end
     function host.pick(title, items, opts) return take("pick", title, items, opts) end
     function host.browse(dir) return take("browse", dir) end
+    -- the browser: the path a test chose ("browse"), or keys for it ("keys")
+    function host.list(view)
+        if script.browse then view.result = take("browse", view); return end
+        host.view = view
+        view:visible(22)
+        for _, k in ipairs(take("keys", view)) do
+            if view.done then break end
+            if #k == 1 or k:match("^=") then
+                for c in k:gsub("^=", ""):gmatch(".") do view:key("char", c) end
+            else view:key(k) end
+            view:visible(22)
+        end
+        if not view.done then view:key("esc"); view:key("esc") end
+    end
     function host.default_dir() return "/data/editor" end
     function host.data_dir() return "/data/editor" end
     function host.clock() return { synced = true, hour = 9, min = 5, text = "2026-11-21 09:05" } end

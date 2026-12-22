@@ -12,6 +12,7 @@ local Buffer = require("buffer")
 local syntax = require("syntax")
 local fileio = require("fileio")
 local runner = require("runner")
+local Browser = require("browser")
 
 local Editor = {}
 Editor.__index = Editor
@@ -23,12 +24,12 @@ local DEFAULTS = {
     wrap = false, line_numbers = false, tab_width = 4, expand_tabs = false,
     auto_indent = true, syntax = true, whitespace = false, hl_line = true,
     font = 0, fill_col = 72, backup = false, scroll_margin = 0,
-    hard_wrap = false, auto_pair = false,
+    hard_wrap = false, auto_pair = false, hidden_files = false,
 }
 Editor.DEFAULTS = DEFAULTS
 local BOOL_SETTINGS = { wrap = true, line_numbers = true, expand_tabs = true,
     auto_indent = true, syntax = true, whitespace = true, hl_line = true,
-    backup = true, hard_wrap = true, auto_pair = true }
+    backup = true, hard_wrap = true, auto_pair = true, hidden_files = true }
 
 local HUGE = math.maxinteger
 
@@ -91,11 +92,38 @@ local function set_lang(doc)
     doc.syn = { "" }
     doc.syn_valid = 1
 end
+Editor.set_lang = set_lang
 
 function Editor:doc_name(d)
     d = d or self.doc
     if not d.path then return "Untitled" end
     return fileio.basename(d.path)
+end
+
+-- The name for the header: from the app folder on ("rogue/main.lua"), or
+-- with the folder when another open file has the same name.
+function Editor:title(d)
+    if not d.path then return "Untitled" end
+    if d.title and d.title_path == d.path and d.title_docs == #self.docs then return d.title end
+    local name = fileio.basename(d.path)
+    local app = runner.project_of(d.path)
+    if app then
+        name = fileio.basename(app) .. d.path:sub(#app + 1)
+    else
+        for _, x in ipairs(self.docs) do
+            if x ~= d and x.path and fileio.basename(x.path) == name then
+                name = fileio.basename(fileio.dir_of(d.path)) .. "/" .. name
+                break
+            end
+        end
+    end
+    d.title, d.title_path, d.title_docs = name, d.path, #self.docs
+    return name
+end
+
+-- Files came or went: work the titles out again.
+function Editor:forget_titles()
+    for _, d in ipairs(self.docs) do d.title = nil end
 end
 
 local function pristine(d)
@@ -2099,43 +2127,35 @@ bind("macro_play", "f9", "A-;")
 
 -- ── Find in files ──
 -- Search every text file under a folder (not hidden ones, not binary ones,
--- none over 256 KB) and list the matching lines; Enter opens one there.
+-- none over 256 KB) and list the matching lines; Enter opens one there. An
+-- open file is searched as it is in the editor, unsaved changes too.
 
 local BINARY_EXT = { png = true, jpg = true, jpeg = true, bmp = true, gif = true,
     bin = true, elf = true, uf2 = true, zip = true, wav = true, mp3 = true,
     qoa = true, mod = true, avi = true, pfn = true, o = true, a = true, so = true,
     tic = true, sig = true, dat = true }
 local GREP_FILE_LIMIT = 256 * 1024
+local GREP_MAX_FILES = 2000
 
 function Editor:grep(needle, dir, progress)
     local fs = fileio.fs
     local results = {}
     local files, scanned = {}, 0
-    local function walk(path, depth)
-        if depth > 6 or #files > 800 then return end
-        local ok, entries = pcall(fs.listDir, path)
-        if not ok or type(entries) ~= "table" then return end
-        for _, e in ipairs(entries) do
-            if e.name:sub(1, 1) ~= "." then
-                local full = (path == "/" and "" or path) .. "/" .. e.name
-                if e.is_dir then
-                    walk(full, depth + 1)
-                else
-                    local ext = e.name:match("%.([%w]+)$")
-                    if not (ext and BINARY_EXT[ext:lower()]) and not e.name:match("~new$") and
-                       not e.name:match("~$") and not e.name:match("^recover%-%x+%.txt$") then
-                        files[#files + 1] = full
-                    end
-                end
-            end
+    local found, all = fileio.walk(dir, { max = GREP_MAX_FILES })
+    for _, path in ipairs(found) do
+        local name = fileio.basename(path)
+        local ext = name:match("%.([%w]+)$")
+        if not (ext and BINARY_EXT[ext:lower()]) and not name:match("~new$") and
+           not name:match("~$") and not name:match("^recover%-%x+%.txt$") then
+            files[#files + 1] = path
         end
     end
-    walk(dir, 0)
     for i, path in ipairs(files) do
         if progress and progress(i, #files) then return results, scanned, false, "cancelled" end
+        local open = self:find_doc(path)
         local size = fs.size(path) or 0
         if size <= GREP_FILE_LIMIT then
-            local r = fileio.load(path)
+            local r = open and open.buf.lines and { lines = open.buf.lines } or fileio.load(path)
             -- a NUL in its first 2 KB: a binary file
             local binary = false
             if r then
@@ -2160,7 +2180,7 @@ function Editor:grep(needle, dir, progress)
             end
         end
     end
-    return results, scanned, false
+    return results, scanned, false, not all and "partial" or nil
 end
 
 function Editor:show_grep()
@@ -2173,7 +2193,8 @@ function Editor:show_grep()
                      right = "", r = r }
     end
     local title = string.format("%d match%s for %s", #g.list, #g.list == 1 and "" or "es", g.needle)
-    if g.more then title = title .. " (first 300)" end
+    if g.more then title = title .. " (first 300)"
+    elseif g.partial then title = title .. " (not all files)" end
     local i = self.host.pick(title, items, { selected = g.last or 1, filter = true })
     if not i then return end
     g.last = i
@@ -2213,9 +2234,13 @@ cmd("grep", "Find in files...", function(ed)
     end
     local list, scanned, more, why = ed:grep(needle, dir, progress)
     if why == "bad pattern" then ed:error("Bad pattern: " .. needle); return end
-    ed.grep_results = { list = list, needle = needle, more = more }
+    ed.grep_results = { list = list, needle = needle, more = more, partial = why == "partial" }
     if why == "cancelled" and #list == 0 then ed:message("Search cancelled"); return end
-    if #list == 0 then ed:message("No match in " .. scanned .. " files under " .. dir); return end
+    if #list == 0 then 
+        ed:message("No match in " .. scanned .. " files under " .. dir ..
+            (why == "partial" and " (not all of them)" or ""))
+        return
+    end
     ed:show_grep()
 end, { ro = true })
 cmd("grep_results", "Find in files: results again", function(ed) ed:show_grep() end, { ro = true })
@@ -2451,20 +2476,15 @@ function Editor:save_doc(d, ask)
                 { { "y", "Yes" }, { "n", "No" } })
             if a ~= "y" then self:message("Not saved"); return false end
         end
-        local dir = fileio.dir_of(p)
-        if dir ~= "" and fs.isDir and not fs.isDir(dir) then
-            local a = self.host.ask("No folder " .. dir .. ". Create it?",
-                { { "y", "Yes" }, { "n", "No" } })
-            if a ~= "y" then self:message("Not saved"); return false end
-            local sofar = ""
-            for part in dir:gmatch("[^/]+") do
-                sofar = sofar .. "/" .. part
-                if not fs.isDir(sofar) then fs.mkdir(sofar) end
-            end
-            if not fs.isDir(dir) then self:error("Cannot create " .. dir); return false end
-        end
         push_hist(self.hist.path, p)
         path = p
+    end
+    local dir = fileio.dir_of(path)
+    if dir ~= "" and fileio.fs.isDir and not fileio.fs.isDir(dir) then
+        local a = self.host.ask("No folder " .. dir .. ". Create it?",
+            { { "y", "Yes" }, { "n", "No" } })
+        if a ~= "y" then self:message("Not saved"); return false end
+        if not fileio.mkdirs(dir) then self:error("Cannot create " .. dir); return false end
     end
     local ok, info = fileio.save(path, d.buf.lines, {
         crlf = d.crlf, trailing_nl = d.trailing_nl, backup = self.settings.backup })
@@ -2475,6 +2495,7 @@ function Editor:save_doc(d, ask)
     d.buf:mark_saved()
     self:drop_recovery(d)
     if renamed then set_lang(d) end
+    self:forget_titles()
     self:remember(d)
     local n = d.buf:count()
     self:message(string.format("Saved %s: %d line%s, %d bytes", fileio.basename(path), n,
@@ -2669,8 +2690,15 @@ end, { ro = true })
 
 cmd("save", "Save", function(ed) ed:save_doc(ed.doc, false) end, { ro = true })
 cmd("save_as", "Save as...", function(ed) ed:save_doc(ed.doc, true) end, { ro = true })
-cmd("open", "Open file...", function(ed)
-    local path = ed.host.browse(ed:base_dir())
+-- The browser on the whole screen. Returns the path chosen, or nil.
+function Editor:browse(title)
+    local view = Browser.new(self, title)
+    self.host.list(view)
+    return view.result
+end
+
+cmd("open", "Browse and open files...", function(ed)
+    local path = ed:browse("Open")
     if path then ed:open_path(path) end
 end, { ro = true })
 cmd("open_path", "Open by path...", function(ed)
@@ -2710,7 +2738,7 @@ cmd("revert", "Reload from disk", function(ed)
 end, { ro = true })
 cmd("insert_file", "Insert file...", function(ed)
     if not ed:can_edit() then return end
-    local path = ed.host.browse(ed:base_dir())
+    local path = ed:browse("Insert file")
     if not path then return end
     local r, err = fileio.load(path)
     if not r then ed:error("Cannot read " .. path .. ": " .. tostring(err)); return end
@@ -2723,6 +2751,7 @@ end)
 bind("save", "C-s")
 bind("save_as", "C-S-s", "A-s")
 bind("open", "C-o")
+bind("open_path", "C-S-o")
 bind("new", "C-n")
 bind("close", "C-q")
 bind("quit", "A-q", "A-x")
@@ -2927,6 +2956,9 @@ local TIPS = {
     "Find: Ctrl+E case, Ctrl+R pattern, Ctrl+T word",
     "Find again: Ctrl+G; previous: Ctrl+Shift+G",
     "Paths: Tab completes, // starts again at /",
+    "Ctrl+O: type part of a name to find a file",
+    "Ctrl+O: Ctrl+N new, Ctrl+R rename, Del delete",
+    "Ctrl+O: Left goes up a folder, Ctrl+H hidden files",
     "Esc: drops the selection, then closes the file",
     "Cut with nothing selected cuts the line",
     "Ctrl+] completes a word; again for the next",

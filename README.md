@@ -32,6 +32,9 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - Unsaved work is copied to the card after 8 s without a key, and offered
   back at the next start if the editor did not close normally (a flat
   battery, Exit App from the system menu)
+- A browser for the whole card (Ctrl+O): a folder tree that starts at the app
+  folder you are working in, where typing finds any file below by part of its
+  name. It makes, renames, moves and deletes files and folders.
 - Runs what you are editing (F5): the app folder the file is in (the nearest
   one above it with `app.json` and `main.lua`), else the file itself as a
   script. When it ends, the editor comes back with the same files open, on the
@@ -56,7 +59,8 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 |---|---|
 | Ctrl+S | Save (asks for a name the first time) |
 | Ctrl+Shift+S, Alt+S | Save as |
-| Ctrl+O | Open a file |
+| Ctrl+O | The browser: open, find, make, rename, delete (below) |
+| Ctrl+Shift+O | Open by path |
 | Ctrl+N | New file |
 | Ctrl+E | Switch between open and recent files |
 | Alt+. / Alt+, | Next / previous open file |
@@ -87,7 +91,7 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+F, Ctrl+W | Find, moving to the first match as you type. In the prompt: Ctrl+E case, Ctrl+R Lua pattern, Ctrl+T whole word |
 | Ctrl+G / Ctrl+Shift+G | Find next / previous |
 | Ctrl+R, Ctrl+H | Replace (Y yes, N no, A all, Q stop) |
-| Ctrl+Shift+F | Find in files under a folder; Enter opens a match at its line |
+| Ctrl+Shift+F | Find in files under a folder (open files as they are in the editor); Enter opens a match at its line |
 | Ctrl+Shift+E | The find-in-files results again |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
 | Alt+] | Jump to the matching bracket |
@@ -95,6 +99,20 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |
+
+| In the browser | |
+|---|---|
+| Type | Find files under the top folder by name; Esc goes back to the tree |
+| Enter | Open the file; open or close the folder |
+| Right / Left | Open a folder / close it, then go to the one above |
+| Ctrl+N | New file here, `sub/name` in a folder; `name/` makes a folder |
+| Ctrl+R | Rename; `sub/`, `../` or a whole path moves it |
+| Del | Delete, after asking |
+| Ctrl+H | Show or hide names that start with a dot |
+
+It will not rename or delete the card's top folders, anything in `/system`, or
+the editor's own folders. A search reads at most 2000 file names. A file that
+is open when it is deleted stays open, unsaved.
 
 | Run | |
 |---|---|

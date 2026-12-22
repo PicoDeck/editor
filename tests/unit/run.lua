@@ -1261,6 +1261,198 @@ test("run: text that is no session restores nothing", function()
     eq(runner.finish(ed, nil, nil), false)
 end)
 
+-- ── The browser ──
+
+local function tree_ed(open, script)
+    local files = app_files()
+    files["/p/.hidden"] = "h"
+    files["/apps/editor/main.lua"] = ""
+    files["/system/config.json"] = "{}"
+    local ed, fs, host = run_ed(files, open, script)
+    host.own_dirs = { "/apps/editor", "/data/editor" }
+    return ed, fs, host
+end
+local function names(view)
+    local out = {}
+    for _, r in ipairs(view:visible(99)) do out[#out + 1] = (r.selected and ">" or "") .. r.left end
+    return out
+end
+
+test("browser: starts at the app folder, on the file being edited", function()
+    local seen
+    local ed = tree_ed({ "/p/lib/util.lua" }, { keys = { function(v) seen = names(v); return { "esc" } end } })
+    ed:key("C-o")
+    lines(seen, { "../", "- lib/", ">    util.lua", "  app.json", "  main.lua" })
+    eq(ed.doc.path, "/p/lib/util.lua")
+end)
+
+test("browser: up to the whole card, and into another folder", function()
+    local seen
+    local ed = tree_ed({ "/p/main.lua" }, { keys = {
+        { "left", "end", "right", "right", "enter" },                      -- /, then system/
+        function(v) seen = v.tree.root; return { "esc" } end } })
+    ed:key("C-o")
+    eq(ed.doc.path, "/system/config.json")
+    ed:switch_to(ed.docs[1])
+    ed:key("C-o")
+    eq(seen, "/p", "a file in an app: its folder again, not the card")
+end)
+
+test("browser: left closes a folder, then goes to the one above", function()
+    local ed = tree_ed({ "/p/lib/util.lua" }, { keys = { function(v)
+        v:key("left"); eq(names(v)[2], ">- lib/")
+        v:key("left"); eq(names(v)[2], ">+ lib/")
+        v:key("left"); eq(v:heading(), "/")
+        eq(v.rows[v.sel].path, "/p")
+        return {}
+    end } })
+    ed:key("C-o")
+end)
+
+test("browser: typing finds files anywhere under the root", function()
+    local ed = tree_ed({ "/p/main.lua" }, { keys = { { "=util", "enter" }, function(v)
+        v:key("char", "u"); v:key("char", "t"); v:key("char", "l")          -- letters in order
+        eq(v.rows[1].path, "/p/lib/util.lua")
+        v:key("char", "z"); eq(#v.rows, 0); v:key("enter"); ok(not v.done)
+        eq((v:footer()), "No match")
+        v:key("esc"); eq(v:heading(), "/p"); ok(not v.done)
+        v:key("char", "%"); eq(#v.rows, 0)
+        return {}
+    end } })
+    ed:key("C-o")
+    eq(ed.doc.path, "/p/lib/util.lua")
+    ed:key("C-o")
+end)
+
+test("browser: a name that starts with the text comes first", function()
+    local ed, fs
+    ed, fs = tree_ed({ "/p/main.lua" }, { keys = { function(v)
+        fs.files["/p/domain.lua"] = ""; fs.files["/p/main_menu/z.lua"] = ""
+        v:key("char", "m"); v:key("char", "a"); v:key("char", "i")
+        eq(v.rows[1].path, "/p/main.lua"); eq(v.rows[2].path, "/p/domain.lua")
+        eq(v.rows[3].path, "/p/main_menu/z.lua")
+        return {}
+    end } })
+    ed:key("C-o")
+end)
+
+test("browser: a search that stops early says so", function()
+    local Browser = require("browser")
+    local max = Browser.MAX_FILES
+    Browser.MAX_FILES = 2
+    local ed = tree_ed({ "/p/main.lua" }, { keys = { function(v)
+        v:key("char", "l"); eq((v:footer()), "Enter: open  (not all files read)")
+        return {}
+    end } })
+    ed:key("C-o")
+    Browser.MAX_FILES = max
+end)
+
+test("browser: hidden names on Ctrl+H, remembered", function()
+    local ed = tree_ed({ "/p/main.lua" }, { keys = { function(v)
+        ok(not table.concat(names(v), " "):find("%.hidden"))
+        v:key("C-h"); ok(table.concat(names(v), " "):find("%.hidden"))
+        return {}
+    end } })
+    ed:key("C-o")
+    ok(ed:state_text():find("set hidden_files 1"))
+end)
+
+test("browser: new file opens, new folder stays in the tree", function()
+    local ed, fs = tree_ed({ "/p/lib/util.lua" }, { keys = { { "C-n" }, { "C-n" }, { "C-n" } },
+        prompt = { "deep/new.lua", "art/", "util.lua" } })
+    ed:key("C-o")
+    eq(ed.doc.path, "/p/lib/deep/new.lua"); ok(fs.files["/p/lib/deep/new.lua"])
+    ed:switch_to(ed.docs[1])
+    ed:key("C-o"); ok(fs.dirs["/p/lib/art"]); eq(ed.doc.path, "/p/lib/util.lua")
+    fs.files["/p/lib/util.lua"] = "keep"
+    ed:key("C-o"); eq(fs.files["/p/lib/util.lua"], "keep")
+    eq(ed.host.view.result, nil)
+end)
+
+test("browser: bad names are refused", function()
+    local notes = {}
+    local ed = tree_ed({ "/p/main.lua" }, { prompt = { "a:b", "..", "  " }, keys = { function(v)
+        for i = 1, 3 do v:key("C-n"); notes[i] = v.note_err end
+        return {}
+    end } })
+    ed:key("C-o")
+    ok(notes[1] and notes[2] and notes[3])
+end)
+
+test("browser: rename takes the open file, its bookmarks and its unsaved work along", function()
+    local ed, fs = tree_ed({ "/p/lib/util.lua" }, { prompt = { "tool.md" }, keys = { { "C-r" } } })
+    ed:type("new ")
+    ed:autosave()
+    ed:key("C-o")
+    eq(fs.files["/p/lib/util.lua"], nil); eq(fs.files["/p/lib/tool.md"], "return {}\n")
+    eq(ed.doc.path, "/p/lib/tool.md"); eq(ed.doc.lang_key, "markdown")
+    eq(ed.recent[1].path, "/p/lib/tool.md")
+    ok(ed.doc.buf:modified())
+    eq(#ed:recoveries(), 1); eq(ed:recoveries()[1].path, "/p/lib/tool.md")
+    eq(ed:title(ed.doc), "p/lib/tool.md")
+end)
+
+test("browser: a folder moves with its open files", function()
+    local ed, fs = tree_ed({ "/p/lib/util.lua" },
+        { prompt = { "/q" }, keys = { { "left", "C-r" } } })            -- into q, which is there
+    ed:key("C-o")
+    eq(fs.files["/q/lib/util.lua"], "return {}\n"); eq(ed.doc.path, "/q/lib/util.lua")
+end)
+
+test("browser: rename changes only the case, never replaces, never nests", function()
+    local ed, fs = tree_ed({ "/p/main.lua" }, { prompt = { "Main.lua", "app.json", "lib/in" }, keys = { { "C-r" },
+        function(v) v:key("C-r"); ok(v.note_err); return {} end,
+        function(v) v:select("/p/lib"); v:key("C-r"); ok(v.note_err); return {} end } })
+    ed:key("C-o"); ok(fs.files["/p/Main.lua"]); eq(fs.files["/p/main.lua"], nil)
+    ed:key("C-o"); eq(fs.files["/p/app.json"], "{}")
+    ed:key("C-o"); ok(fs.files["/p/lib/util.lua"])
+end)
+
+test("browser: delete asks, and an open file is then unsaved", function()
+    local asked = {}
+    local ed, fs = tree_ed({ "/p/lib/util.lua" }, {
+        ask = { "n", function(q, c) asked = { q, c[1][1] }; return "y" end, "y" },
+        keys = { { "left", "del" }, { "left", "del" } } })
+    ed:key("C-o"); ok(fs.files["/p/lib/util.lua"])
+    ed:key("C-o"); eq(fs.files["/p/lib/util.lua"], nil); eq(fs.dirs["/p/lib"], nil)
+    eq(asked[1], "Delete lib/ and 1 file?"); eq(asked[2], "n", "Enter keeps it")
+    ok(ed.doc.buf:modified(), "still open, unsaved")
+    ed:key("C-s"); eq(fs.files["/p/lib/util.lua"], "return {}\n", "saved again, folder and all")
+end)
+
+test("browser: the card's own folders and the editor's are kept", function()
+    local ed, fs = tree_ed({ "/p/main.lua" }, { keys = { function(v)
+        v:go_up()
+        for _, p in ipairs({ "/apps", "/data", "/system", "/system/config.json", "/apps/editor", "/data/editor" }) do
+            v:reveal(p)
+            eq(v.rows[v.sel].path, p)
+            v:key("del"); ok(v.note_err, p)
+            v:key("C-r"); ok(v.note_err, p)
+        end
+        return {}
+    end } })
+    ed:key("C-o")
+    ok(fs.files["/system/config.json"])
+end)
+
+test("titles: from the app folder, or with the folder for two of a name", function()
+    local ed = tree_ed({ "/p/lib/util.lua", "/q/one.lua" })
+    eq(ed:title(ed.docs[1]), "p/lib/util.lua"); eq(ed:title(ed.docs[2]), "one.lua")
+    fileio.fs.files["/r/one.lua"] = ""
+    ed:open_path("/r/one.lua")
+    eq(ed:title(ed.docs[2]), "q/one.lua"); eq(ed:title(ed.docs[3]), "r/one.lua")
+end)
+
+test("find in files sees unsaved text", function()
+    local ed = tree_ed({ "/p/main.lua" }, { prompt = { "zebra", "/p" }, pick = { function(_, items)
+        eq(#items, 1); return 1
+    end } })
+    ed:type("--zebra ")
+    ed:key("C-S-f")
+    eq(ed.doc.path, "/p/main.lua"); eq(ed:selected_text(), "zebra")
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).

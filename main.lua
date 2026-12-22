@@ -100,12 +100,15 @@ end
 local function draw_header(title)
     if not title then
         local d = ed.doc
-        local name = ed:doc_name(d)
+        local name = tu.cells(ed:title(d), 4).text      -- the font is ASCII: one cell a char
         local flag = d.readonly and " [RO]" or (d.buf:modified() and " [+]" or "")
         local pre = #ed.docs > 1 and string.format("%d/%d ", ed:doc_index(d) or 1, #ed.docs) or ""
-        name = tu.cells(name, 4).text      -- the font is ASCII: one cell a char
         local room = 34 - #pre - #flag
-        if #name > room then name = name:sub(1, room - 2) .. ".." end
+        if #name > room then      -- the file's own name matters most
+            local base = tu.cells(ed:doc_name(d), 4).text
+            if #base + 2 <= room then name = ".." .. name:sub(-(room - 2))
+            else name = base:sub(1, room - 2) .. ".." end
+        end
         title = pre .. name .. flag
     end
     ui.drawHeader(title)
@@ -420,6 +423,13 @@ local function next_key(draw)
     end
 end
 
+-- What a prompt or question is asked over: the document, or the list that
+-- asked it.
+local backdrop = nil
+local function draw_behind()
+    if backdrop then backdrop() else draw_header(); draw_doc(false) end
+end
+
 -- ── Prompt (one line in the bar) ─────────────────────────────────────────────
 
 local function complete_path(text)
@@ -465,8 +475,7 @@ local function prompt(label, default, opts)
     local toggles = opts.toggles or {}
 
     local function draw()
-        draw_header()
-        draw_doc(false)
+        draw_behind()
         bar()
         local x = 6
         disp.drawText(x, TY, label, C_ACCENT, C_BAR)
@@ -617,8 +626,7 @@ end
 
 local function ask(question, choices)
     local function draw()
-        draw_header()
-        draw_doc(false)
+        draw_behind()
         bar()
         local x = 6
         disp.drawText(x, TY, question, C_ACCENT, C_BAR)
@@ -656,11 +664,11 @@ end
 
 local theme = View.theme
 local C_RIGHT_SEL = { 190, 200, 230 }
-local function list_row(left, right, selected, dim, width, header)
+local function list_row(left, right, selected, dim, width, header, dir)
     local chars, fgs, bgs = {}, {}, {}
     local bg = selected and theme.sel_bg or theme.bg
     local lfg = dim and theme.dim or theme.fg
-    if header then lfg = theme.op; bg = theme.line_bg end
+    if header then lfg = theme.op; bg = theme.line_bg elseif dir then lfg = theme.key end
     -- one cell a character (the font is ASCII), so the columns line up
     left = tu.cells(left, 4).text
     right = tu.cells(right or "", 4).text
@@ -676,6 +684,32 @@ local function list_row(left, right, selected, dim, width, header)
     if pad > 0 then put(string.rep(" ", pad), lfg) end
     put(right, selected and C_RIGHT_SEL or theme.gutter_fg)
     return View.encode(chars, fgs, bgs, n)
+end
+
+-- The line above a list: its filter, or what it says without one.
+local function filter_row(text, typed, width)
+    local chars, fgs, bgs = {}, {}, {}
+    local s = tu.cells(text, 4).text
+    if #s > width then s = ".." .. s:sub(-(width - 2)) end
+    for i = 1, width do
+        chars[i] = i <= #s and s:sub(i, i) or " "
+        fgs[i] = (typed and i > 7) and theme.fg or theme.op
+        bgs[i] = theme.line_bg
+    end
+    return View.encode(chars, fgs, bgs, width)
+end
+
+-- Rows in the terminal area, with a scrollbar when there are more than fit:
+-- top is the first shown of total, shown how many fit.
+local function draw_rows(rows, total, top, shown)
+    local sb = total > shown
+    term:setScrollbar(sb)
+    if sb then term:setScrollInfo(total, top - 1) end
+    put_rows(rows)
+    term_dirty = true
+    term:setCursorVisible(false)
+    term:render()
+    disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
 end
 
 local function pick(title, items, opts)
@@ -748,21 +782,10 @@ local function pick(title, items, opts)
         end
         if top < 1 then top = 1 end
         local sb = #vis > list_rows
-        term:setScrollbar(sb)
-        if sb then term:setScrollInfo(#vis, top - 1) end
         local width = COLS - (sb and 1 or 0)
         local rows = {}
         if show_filter then
-            local f = filter == "" and "(type to filter)" or filter
-            local chars, fgs, bgs = {}, {}, {}
-            local s = " Find: " .. f
-            for i = 1, math.min(#s, width) do
-                chars[i] = s:sub(i, i)
-                fgs[i] = (i > 7 and filter ~= "") and theme.fg or theme.op
-                bgs[i] = theme.line_bg
-            end
-            for i = #s + 1, width do chars[i] = " "; fgs[i] = theme.fg; bgs[i] = theme.line_bg end
-            rows[1] = View.encode(chars, fgs, bgs, width)
+            rows[1] = filter_row(" Find: " .. (filter == "" and "(type to filter)" or filter), filter ~= "", width)
         end
         for r = 1, list_rows do
             local vi = top + r - 1
@@ -774,11 +797,7 @@ local function pick(title, items, opts)
                 rows[#rows + 1] = ""
             end
         end
-        put_rows(rows)
-        term_dirty = true
-        term:setCursorVisible(false)
-        term:render()
-        disp.fillRect(0, TERM_END, 320, FOOT_Y - TERM_END, disp.BLACK)
+        draw_rows(rows, #vis, top, list_rows)
         bar()
         disp.drawText(6, TY, #vis == 0 and "No match" or "Enter: choose  Esc: back", C_DIM, C_BAR)
         local pos = #vis > 0 and (sel .. "/" .. #vis) or "0"
@@ -812,6 +831,45 @@ local function pick(title, items, opts)
         end
         if not more_keys() then draw() end
     end
+end
+
+-- A list that keeps its own rows and takes its own keys (browser.lua), until
+-- it is done.
+local function list(view)
+    local shown = ROWS - 1
+    local function body()
+        draw_header(view.title)
+        apply_font()
+        local vis = view:visible(shown)
+        local total = #view.rows
+        local width = COLS - (total > shown and 1 or 0)
+        local text, typed = view:heading()
+        local rows = { filter_row((typed and " Find: " or " ") .. text, typed, width) }
+        for _, r in ipairs(vis) do
+            rows[#rows + 1] = list_row(r.left, r.right, r.selected, false, width, false, r.dir)
+        end
+        for i = #rows + 1, ROWS do rows[i] = "" end
+        draw_rows(rows, total, view.top, shown)
+    end
+    local function draw()
+        body()
+        bar()
+        local pos = #view.rows > 0 and (view.sel .. "/" .. #view.rows) or "0"
+        local rw = disp.textWidth(pos)
+        disp.drawText(320 - 6 - rw, TY, pos, C_DIM, C_BAR)
+        local text, is_err = view:footer()
+        disp.drawText(6, TY, fit(text, (320 - 6 - rw - 12) // 6), is_err and C_ERR or C_DIM, C_BAR)
+        disp.flush()
+    end
+    backdrop = body
+    draw()
+    while true do
+        local k = next_key(draw)
+        view:key(k[1], k[2])
+        if view.done then break end
+        if not more_keys() then draw() end
+    end
+    backdrop = nil
 end
 
 -- ── Progress ─────────────────────────────────────────────────────────────────
@@ -852,17 +910,13 @@ end
 host.prompt = prompt
 host.ask = ask
 host.pick = pick
+host.list = list
 host.progress = progress
-function host.browse(dir)
-    if dir and dir ~= "" and not fs.isDir(dir) then dir = nil end
-    local p = fs.browse(dir)
-    input.clearState()
-    return p
-end
 function host.default_dir()
     return (fs.appPath("x"):gsub("/x$", ""))
 end
 host.data_dir = host.default_dir
+host.own_dirs = { APP_DIR, host.default_dir() }     -- the browser keeps these
 function host.json_error(text)
     if not pc.json then return nil end
     local ok, v, err = pcall(pc.json.decode, text)
@@ -1029,7 +1083,7 @@ local pending = nil   -- a system menu item's action, run by the main loop
 local function start_screen()
     local recs = ed:recoveries()
     if #ed.recent == 0 and #recs == 0 then
-        local p = host.browse(ed.last_dir)
+        local p = ed:browse("Text Editor")
         if not (p and ed:open_path(p)) then ed:new_file() end
         return
     end
@@ -1052,7 +1106,7 @@ local function start_screen()
     if it.rec then
         ed:open_recovery(it.rec)
     elseif it.browse then
-        local p = host.browse(ed.last_dir)
+        local p = ed:browse("Open")
         if p then ed:open_path(p) end
     elseif it.path then
         ed:open_path(it.path)
@@ -1062,6 +1116,7 @@ end
 local function run_key(name, ch)
     local ok, err = pcall(ed.key, ed, name, ch)
     if not ok then
+        backdrop = nil
         -- the OS's exit signal (a light userdata) is not ours to catch
         if type(err) ~= "string" then error(err, 0) end
         local d = ed.doc

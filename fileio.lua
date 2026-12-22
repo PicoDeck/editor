@@ -108,6 +108,43 @@ function M.basename(path)
     return path:match("[^/]*$")
 end
 
+-- Make a folder and those above it. True when it is there.
+function M.mkdirs(dir)
+    local fs = M.fs
+    local sofar = ""
+    for part in dir:gmatch("[^/]+") do
+        sofar = sofar .. "/" .. part
+        if not fs.isDir(sofar) then fs.mkdir(sofar) end
+    end
+    return sofar == "" or fs.isDir(sofar)
+end
+
+-- walk(root, opts) -> the paths of the files under root, sorted, and whether
+-- that is all of them. opts.max (files), opts.hidden (names starting with "."
+-- too), opts.progress(folders read, folders known): true from it stops.
+function M.walk(root, opts)
+    local fs = M.fs
+    local max = opts.max or 2000
+    local dirs, files, all = { root }, {}, true
+    local i = 1
+    while dirs[i] and all do
+        local dir = dirs[i]
+        if opts.progress and opts.progress(i, #dirs) then all = false; break end
+        local okl, entries = pcall(fs.listDir, dir)
+        for _, e in ipairs(okl and type(entries) == "table" and entries or {}) do
+            if opts.hidden or e.name:sub(1, 1) ~= "." then
+                local path = (dir == "/" and "" or dir) .. "/" .. e.name
+                if e.is_dir then dirs[#dirs + 1] = path
+                elseif #files >= max then all = false; break
+                else files[#files + 1] = path end
+            end
+        end
+        i = i + 1
+    end
+    table.sort(files)
+    return files, all
+end
+
 -- save(path, lines, opts) -> true, bytes | false, err
 -- opts.crlf, opts.trailing_nl, opts.backup (keep the old file as path~).
 -- Writes path~new first; the old file is replaced only once that is whole.

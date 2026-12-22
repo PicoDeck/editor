@@ -1,7 +1,7 @@
 """Text Editor in the PicoDeck simulator. Moved from PicoDeck's tests/e2e
 (test_idle_apps.py, test_terminal.py) when the app got this repo.
 
-It starts in the file browser; Esc there opens a new, empty file."""
+It starts in its browser (browser.lua); Esc there opens a new, empty file."""
 import time
 
 from conftest import APP, stage
@@ -157,7 +157,9 @@ def test_replace_all_and_save(simulator):
     path.write_text("a cat\nthe cat sat\n")
     simulator.launch_app(APP)
     time.sleep(0.8)
-    _key(simulator, "enter")       # the browser opens in the data dir: pets.txt
+    _type(simulator, "pets")       # the browser finds it from the card's root
+    time.sleep(0.3)
+    _key(simulator, "enter")
     time.sleep(0.4)
     assert _rows(simulator)[0] == "a cat"
     _ctrl(simulator, "r")
@@ -233,10 +235,8 @@ def test_a_held_arrow_repeats(simulator):
     path = _card(simulator, DATA + "/many.txt")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(f"line {i}\n" for i in range(1, 80)))
-    simulator.launch_app(APP)
+    simulator.launch_app(APP, file="/" + DATA + "/many.txt")
     time.sleep(0.8)
-    _key(simulator, "enter")
-    time.sleep(0.4)
     simulator.call("inject_button", {"button": "down", "action": "press"})
     time.sleep(1.2)
     simulator.call("inject_button", {"button": "down", "action": "release"})
@@ -403,3 +403,62 @@ def test_run_asks_when_the_editor_is_the_default_for_lua(simulator):
     simulator.keypress("esc")
     _wait_rows(simulator, lambda r: r[0].startswith("picocalc"))
     _quit(simulator)
+
+
+# ── The browser (Ctrl+O) ─────────────────────────────────────────────────────
+
+def _project(sim):
+    _write(sim, "data/game/app.json", '{"id": "dev.game", "name": "Game"}')
+    _write(sim, "data/game/main.lua", 'require("lib.util")\n')
+    _write(sim, "data/game/lib/util.lua", "return {}\n")
+    stage(sim)
+    sim.launch_app(APP, file="/data/game/lib/util.lua")
+    time.sleep(0.8)
+
+
+def test_the_browser_shows_the_app_folder_and_finds_a_file(simulator):
+    _project(simulator)
+    _ctrl(simulator, "o")
+    rows = [r.rstrip() for r in _rows(simulator)[:6]]
+    assert rows[0] == " /data/game"
+    assert rows[1].split() == ["../", "up"]
+    assert rows[2].strip() == "- lib/"
+    assert rows[3].split() == ["util.lua", "10", "B", "[open]"]
+    assert rows[4].split()[0] == "app.json"
+    _type(simulator, "mai")
+    assert _rows(simulator)[0].rstrip() == " Find: mai"
+    _key(simulator, "enter")
+    assert _rows(simulator)[0].startswith("require")
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)
+
+
+def test_the_browser_makes_renames_and_deletes_on_the_card(simulator):
+    _project(simulator)
+    game = _card(simulator, "data/game")
+    _ctrl(simulator, "o")
+    _ctrl(simulator, "n")
+    _type(simulator, "sub/new.lua\n")         # a file, and the folder it is in
+    time.sleep(0.3)
+    assert (game / "lib/sub/new.lua").read_text() == ""
+    _type(simulator, "x = 1")
+    _ctrl(simulator, "s")
+    _ctrl(simulator, "o")
+    _ctrl(simulator, "r")
+    for _ in range(7):
+        _key(simulator, "backspace")
+    _type(simulator, "old.lua\n")
+    time.sleep(0.3)
+    assert (game / "lib/sub/old.lua").read_text() == "x = 1\n"
+    assert not (game / "lib/sub/new.lua").exists()
+    _key(simulator, "left")                   # its folder
+    _key(simulator, "del")
+    _key(simulator, "enter")                  # Enter is No
+    assert (game / "lib/sub/old.lua").exists()
+    _key(simulator, "del")
+    _key(simulator, "y")
+    time.sleep(0.3)
+    assert not (game / "lib/sub").exists()
+    assert (game / "lib/util.lua").exists()
+    simulator.exit_app()
+    simulator.wait_for_exit(timeout=10)
