@@ -16,6 +16,7 @@ local Browser = require("browser")
 local outline = require("outline")
 local definition = require("definition")
 local replacer = require("replacer")
+local evaluate = require("evaluate")
 
 local Editor = {}
 Editor.__index = Editor
@@ -2009,6 +2010,29 @@ cmd("complete", "Complete word", function(ed)
     local s = d.cx
     while s > 1 and tu.is_word_byte(line:byte(s - 1)) do s = s - 1 end
     local prefix = line:sub(s, d.cx - 1)
+    -- after "table.": what that table has, when it is known
+    local chain = d.lang_key == "lua" and line:sub(1, s - 1):match("([%a_][%w_%.]*)[%.:]$")
+    if chain and not line:sub(1, s - 1):find("%.%.$") then
+        local members = definition.members(ed, d.cy, s, chain, ed.host.globals or _G)
+        local items = {}
+        for _, m in ipairs(members or {}) do
+            if m.name:sub(1, #prefix):lower() == prefix:lower() and m.name ~= prefix then
+                items[#items + 1] = { label = m.name, right = m.what }
+            end
+        end
+        local i = #items == 1 and 1 or #items > 1 and ed.host.pick(chain .. ".", items, { filter = true })
+        if #items > 0 then
+            if i then
+                buf:seal()
+                ed:change("insert", function()
+                    buf:delete(d.cy, s, d.cy, d.cx)
+                    d.cx = s
+                    ed:insert_at_cursor(items[i].label)
+                end)
+            end
+            return
+        end
+    end
     if prefix == "" then ed:message("No word to complete"); return end
     local cands, seen = {}, { [prefix] = true }
     local n = buf:count()
@@ -2464,7 +2488,9 @@ bind("check", "C-t")
 cmd("run", "Run (the app folder, or this file)", function(ed) runner.run(ed) end, { ro = true })
 cmd("run_file", "Run this file only", function(ed) runner.run(ed, true) end, { ro = true })
 cmd("run_error", "Go to the last run's error", function(ed) runner.show_error(ed) end, { ro = true })
+cmd("run_here", "Run here as plain Lua, show the output", function(ed) evaluate.run(ed) end, { ro = true })
 bind("run", "f5")
+bind("run_here", "C-S-p")
 bind("run_file", "C-f5")
 
 -- ── Files ──
@@ -3024,7 +3050,7 @@ bind("escape", "esc")
 local SECTIONS = {
     { "File", { "save", "save_as", "write_selection", "open", "open_path", "switch", "new",
         "next_file", "prev_file", "close", "revert", "insert_file", "info", "quit" } },
-    { "Run", { "run", "run_file", "run_error", "check" } },
+    { "Run", { "run", "run_file", "run_here", "run_error", "check" } },
     { "Edit", { "undo", "redo", "cut", "copy", "paste", "mark", "select_all",
         "select_line", "duplicate", "move_up", "move_down", "comment",
         "indent", "unindent", "delete_word_left", "delete_word_right",
@@ -3057,6 +3083,7 @@ local TIPS = {
     "Esc: drops the selection, then closes the file",
     "Cut with nothing selected cuts the line",
     "Ctrl+] completes a word; again for the next",
+    "Ctrl+] after picocalc.fs. or util. lists what it has",
     "Alt+I bookmarks a line; Alt+Shift+Up/Down jump",
     "F8 records keys, F9 plays them back",
     "Alt+Left / Alt+Right: back and forward after jumps",
@@ -3066,6 +3093,8 @@ local TIPS = {
     "Ctrl+Shift+R replaces in files, after showing every",
     "match; its undo is in this list",
     "Ctrl+T checks Lua or JSON; saving checks too",
+    "Ctrl+Shift+P runs the file or selection here and",
+    "shows what it prints: plain Lua, no picocalc",
     "F5 saves and runs; the files come back after it",
 }
 
@@ -3115,7 +3144,7 @@ local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true
     match_bracket = true, top = true, bottom = true, next_bookmark = true,
     prev_bookmark = true, switch = true, next_file = true, prev_file = true,
     open = true, open_path = true, grep = true, grep_results = true, check = true,
-    run_error = true, functions = true, definition = true }
+    run_error = true, run_here = true, functions = true, definition = true }
 
 function Editor:run(id)
     local c = CMDS[id]

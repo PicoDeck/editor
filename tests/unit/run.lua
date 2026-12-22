@@ -1920,6 +1920,126 @@ test("replace in files: the list's keys, the preview, long lines", function()
     ed:key("C-S-r")
 end)
 
+-- ── Run here ──
+
+local function here(text, before, files)
+    local seen, ed
+    files = files or {}
+    files["/p/app.json"], files["/p/main.lua"] = "{}", text
+    ed = make(nil, { keys = { function(v)
+        seen = {}
+        for i, r in ipairs(v.rows) do seen[i] = r.text end
+        return { v.error_at and "enter" or "esc" }
+    end } }, files)
+    ed:open_path("/p/main.lua")
+    if before then before(ed) end
+    ed:key("C-S-p")
+    return seen, ed
+end
+
+test("run here: what it prints, and what it returns", function()
+    lines(here("print('a', 1, nil)\nprint()\nprint('x\\ny')\nreturn 1 + 1, 'z'"), { "a       1       nil", "", "x", "y", "= 2", "= z" })
+    lines(here("local x = 1"), { "(it printed nothing)" })
+    lines(here("#!/bin/lua\nprint(('ab'):rep(30))"), { ("ab"):rep(30):sub(1, 51), ("ab"):rep(30):sub(52) })
+end)
+
+test("run here: an error leads to its line, here and in a module", function()
+    local seen, ed = here("print(1)\nlocal t\nt.x = 1")
+    ok(seen[2]:find("^main.lua:3: attempt to index")); eq(ed.doc.cy, 3)
+    seen, ed = here("print(")
+    ok(seen[1]:find("^main.lua:1: ")); eq(ed.doc.cy, 1)
+    seen, ed = here("require('lib.u').go()", nil, { ["/p/lib/u.lua"] = "local M = {}\nfunction M.go()\n  error('bad')\nend\nreturn M" })
+    eq(seen[1], "lib/u.lua:3: bad"); eq(ed.doc.path, "/p/lib/u.lua"); eq(ed.doc.cy, 3)
+    ok(here("require('gone')")[1]:find("module 'gone' not found"))
+    ok(here("error({})")[1]:find("^error: table"))
+end)
+
+test("run here: the selection, an expression or lines", function()
+    local text = "local a = 2\nprint(3 * 4)\nprint(5)\nboom()\n"
+    lines(here(text, function(ed) ed:select_match(2, 7, 11) end), { "= 12" })
+    local seen = here(text, function(ed) ed.doc.my, ed.doc.mx, ed.doc.cy, ed.doc.cx = 3, 1, 4, 7 end)
+    eq(seen[1], "5"); ok(seen[2]:find("^main.lua:4: "), seen[2])
+end)
+
+test("run here: reads the editor's text, writes nothing", function()
+    local seen, ed = here("x", function(ed) ed:key("C-a"); ed:type("print('new')") end)
+    eq(seen[1], "new"); eq(fileio.fs.files["/p/main.lua"], "x"); ok(ed.doc.buf:modified())
+end)
+
+test("run here: the editor is out of its reach", function()
+    lines(here("print(x, Editor)\nx = 1\nprint(_G.x, load('return x')())"), { "nil     nil", "1       1" })
+    eq(rawget(_G, "x"), nil)
+    ok(here("picocalc.fs.delete('/p/main.lua')")[1]:find("picocalc.fs needs a real run: F5", 1, true))
+    ok(here("picocalc.sys.exit()")[1]:find("picocalc.sys.exit needs a real run", 1, true))
+    lines(here("print(io, os, debug, package)"), { "nil     nil     nil     nil" })
+    local len = string.len
+    here("function string.trim(s) return s end\nstring.len = nil\ngetmetatable('').__index = nil\nmath.pi = 3\nprint(1)")
+    eq(string.len, len); eq(string.trim, nil); ok(("x"):rep(2) == "xx"); ok(math.pi > 3.1)
+    here("setmetatable(table, { __index = error })\nerror('x')"); eq(getmetatable(table), nil)
+end)
+
+test("run here: stops a program that prints for ever, and on Esc", function()
+    local seen = here("while true do print('x') end")
+    eq(#seen, 2001); eq(seen[2001], "Stopped after 2000 lines")
+    seen = here("while true do pcall(print, 'x'); n = (n or 0) + 1; if n > 3000 then break end end")
+    eq(seen[#seen], "Stopped after 2000 lines", "also when it catches the error")
+    seen = here("while true do print('x') end", function(ed) ed.host.progress = function() return true end end)
+    eq(seen[#seen], "Stopped"); eq(#seen, 16)
+end)
+
+-- ── Completing members ──
+
+local function complete(text, script, files)
+    files = files or {}
+    files["/p/app.json"] = "{}"
+    local before = text:match("^(.-)|")
+    files["/p/main.lua"] = text:gsub("|", "", 1)
+    local ed = make(nil, script, files)
+    ed.host.globals = { string = string, picocalc = { fs = { read = print, readFile = print, exists = print },
+        input = { BTN_ESC = 16 }, sys = { sleep = print } } }
+    ed:open_path("/p/main.lua")
+    local d = ed.doc
+    d.cy = select(2, before:gsub("\n", "")) + 1
+    d.cx = #before:match("[^\n]*$") + 1
+    ed:key("C-]")
+    return d.buf:line(d.cy), ed
+end
+
+test("complete: what the system's tables have", function()
+    local seen
+    local function first(title, items)
+        seen = { title }
+        for _, it in ipairs(items) do seen[#seen + 1] = it.label .. " " .. it.right end
+        return 2
+    end
+    eq(complete("picocalc.fs.|", { pick = { first } }), "picocalc.fs.read")
+    lines(seen, { "picocalc.fs.", "exists ()", "read ()", "readFile ()" })
+    eq(complete("local pc = picocalc\nlocal fs, sys = pc.fs, pc.sys\nx = fs.re|(1)", { pick = { first } }), "x = fs.readFile(1)")
+    local text, ed = complete("local sys = picocalc.sys\nsys.SL|")
+    eq(text, "sys.sleep"); ed:key("C-z"); eq(ed.doc.buf:line(2), "sys.SL")
+    complete("picocalc.input.|x", { pick = { false } })
+    eq(complete("picocalc.input.|"), "picocalc.input.BTN_ESC")
+    eq(complete("picocalc.fs.ex|", { pick = {} }), "picocalc.fs.exists")
+end)
+
+test("complete: a module's, and self's", function()
+    local util = { ["/p/lib/util.lua"] = "local M = {}\nM.MAX = 3\nfunction M.clamp(v, lo)\nend\n-- M.old = 1\nlocal function no() end\nreturn M\n" }
+    local seen
+    eq(complete("local util = require('lib.util')\nutil.|", { pick = { function(_, items)
+        seen = {}
+        for i, it in ipairs(items) do seen[i] = it.label .. " " .. it.right end
+        return 2
+    end } }, util), "util.clamp")
+    lines(seen, { "MAX ", "clamp (v, lo)" })
+    eq(complete("function A:jump()\nend\nfunction B:run()\nend\nfunction A:x()\n  self:j|\nend"), "  self:jump")
+end)
+
+test("complete: words of the file, when the table is not known", function()
+    eq(complete("speed = 1\nthing.sp|"), "thing.speed")
+    eq(complete("speed = 1\nx = a..sp|"), "x = a..speed")
+    local _, ed = complete("thing.|"); eq(ed.msg, "No word to complete")
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).

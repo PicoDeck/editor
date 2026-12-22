@@ -560,3 +560,47 @@ def test_replace_in_files_on_the_card_and_undone_after_a_restart(simulator):
     assert util.read_bytes() == b"-- speed\r\nreturn speed\nend_of speed"
     _quit(simulator)
     simulator.wait_for_exit(timeout=10)
+
+
+# ── Run here (Ctrl+Shift+P), and completion from the firmware's tables ───────
+
+def test_run_here_shows_output_and_goes_to_an_error(simulator):
+    _write(simulator, "data/t/a.lua", "for i = 1, 3 do print(i, i * i) end\nerror('oops')\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/t/a.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "p", shift=True)
+    time.sleep(0.3)
+    rows = [r.strip() for r in _rows(simulator)[:6]]
+    assert rows[1:5] == ["1       1", "2       4", "3       9", "a.lua:2: oops"], rows
+    _key(simulator, "enter")
+    assert simulator.get_terminal_buffer()["cursor_y"] == 1
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)
+
+
+def test_a_program_that_never_ends_is_exited_with_the_work_kept(simulator):
+    _write(simulator, "data/t/a.lua", "while true do end\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/t/a.lua")
+    time.sleep(0.8)
+    _type(simulator, " ")
+    _ctrl(simulator, "p", shift=True)
+    time.sleep(0.5)
+    simulator.exit_app()
+    simulator.wait_for_exit(timeout=10)
+    data = _card(simulator, DATA)
+    assert any("while true" in p.read_text() for p in data.glob("recover-*.txt"))
+
+
+def test_completion_lists_what_the_firmware_has(simulator):
+    _write(simulator, "data/t/a.lua", "local fs = picocalc.fs\nfs.readF\n")
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/t/a.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "l")
+    _type(simulator, "2:9\n")
+    _ctrl(simulator, "]")
+    assert _rows(simulator)[1].rstrip() == "fs.readFile"
+    simulator.exit_app()
+    simulator.wait_for_exit(timeout=10)

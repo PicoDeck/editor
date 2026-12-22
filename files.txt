@@ -11,3 +11,4 @@ browser.lua
 outline.lua
 definition.lua
 replacer.lua
+evaluate.lua

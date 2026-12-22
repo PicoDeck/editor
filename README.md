@@ -88,7 +88,7 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Alt+Up / Alt+Down | Move lines up / down |
 | Tab / Ctrl+Tab | Indent / unindent (the selected lines) |
 | Ctrl+/ | Comment or uncomment lines |
-| Ctrl+] | Complete the word from words in the file (again for the next) |
+| Ctrl+] | Complete the word from words in the file (again for the next). In Lua, after `picocalc.fs.`, a name for it, a module or `self.`: list what it has |
 | Ctrl+J | Justify the paragraph |
 | Ctrl+Bksp / Ctrl+Del | Delete a word back / forward |
 | Alt+K / Alt+T | Cut to the end of the line / of the file |
@@ -144,6 +144,14 @@ is open when it is deleted stays open, unsaved.
 |---|---|
 | F5 | Save and run the app folder, or the script |
 | Ctrl+F5 | Run this file only, as a script |
+| Ctrl+Shift+P | Run the file or the selection here, as plain Lua, and show what it prints (below) |
+
+A program's `print` goes to the USB console, so after F5 it is not seen here.
+Ctrl+Shift+P is for trying things out: it runs what is in the editor, saved or
+not, with Lua's own functions, `require` and a clock, and lists the output and
+the values returned. The rest of `picocalc` needs a real run. Esc stops a
+program that prints; one that loops without printing is ended with *Exit* in
+the system menu, and unsaved files are offered again at the next start.
 
 F5 saves the files it runs. Unsaved work in other files is kept and comes back
 unsaved; undo history does not survive a run. A script on its own can only

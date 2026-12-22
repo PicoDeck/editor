@@ -330,6 +330,76 @@ local function lines_with(ed, path, word)
     return r and r.lines
 end
 
+-- ── What a table has ─────────────────────────────────────────────────────────
+
+-- The names after "chain." before line y, column x, for completion:
+-- { { name, what } } sorted, or nil when the table is not known. The
+-- system's are looked up in the tables themselves (globals), so they are what
+-- this firmware has; a module's or a class's are read from its file.
+function M.members(ed, y, x, chain, globals)
+    local d = ed.doc
+    local lines = d.buf.lines
+    local first = chain:match("^[%w_]+")
+    local from = origin(lines, y, x, first, 1)
+    local out, seen = {}, {}
+    local function add(name, what)
+        if not seen[name] then
+            seen[name] = true
+            out[#out + 1] = { name = name, what = what }
+        end
+    end
+    if from and from.lib then
+        local t = globals
+        for part in (from.lib .. chain:sub(#first + 1)):gmatch("[%w_]+") do
+            t = type(t) == "table" and rawget(t, part) or nil
+        end
+        if type(t) ~= "table" then return nil end
+        for k, v in next, t do
+            if type(k) == "string" and k:find("^[%a_][%w_]*$") then
+                local kind = type(v)
+                add(k, kind == "function" and "()" or kind == "table" and "table" or tostring(v))
+            end
+        end
+    else
+        local path, owner = d.path, chain:match("([%w_]+)$")
+        local there = lines
+        if from then
+            if not d.path then return nil end
+            local root = runner.project_of(d.path) or fileio.dir_of(d.path)
+            path = find_file(ed, "lua", from.module, root)
+            there = path and lines_with(ed, path, "")
+            owner = nil
+            if not there then return nil end
+        elseif chain == "self" then
+            for yy = y, 1, -1 do
+                local class = lines[yy]:match("^%s*function%s+[%w_%.]-([%w_]+):[%w_]+")
+                if class then owner = class; break end
+            end
+        elseif first ~= chain then
+            return nil
+        end
+        -- a module's own table is the one it returns
+        if not owner then
+            for yy = #there, math.max(1, #there - 20), -1 do
+                owner = there[yy]:match("^return%s+([%a_][%w_]*)%s*$")
+                if owner then break end
+            end
+            if not owner then return nil end
+        end
+        local field = "^%s*" .. owner .. "%.([%a_][%w_]*)%s*=[^=]"
+        for yy, text in ipairs(there) do
+            if text:find(owner, 1, true) then
+                local name, args = text:match("^%s*function%s+" .. owner .. "[%.:]([%a_][%w_]*)%s*(%b())")
+                if not name then name = text:match(field) end
+                if name and outline.is_code("lua", there, yy, 1) then add(name, args or "") end
+            end
+        end
+        if #out == 0 then return nil end
+    end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
+end
+
 -- ── Going there ──────────────────────────────────────────────────────────────
 
 local function go(ed, hit)
