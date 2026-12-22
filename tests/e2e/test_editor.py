@@ -462,3 +462,27 @@ def test_the_browser_makes_renames_and_deletes_on_the_card(simulator):
     assert (game / "lib/util.lua").exists()
     simulator.exit_app()
     simulator.wait_for_exit(timeout=10)
+
+
+# ── The function list (Ctrl+Shift+L) ─────────────────────────────────────────
+
+def test_the_function_list_opens_on_the_current_one_and_narrows(simulator):
+    body = "".join(f"local function step{i}(a)\n    return a + {i}\nend\n\n" for i in range(1, 41))
+    _write(simulator, "data/long.lua", body)
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/long.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "l")
+    _type(simulator, "158\n")
+    _ctrl(simulator, "l", shift=True)
+    rows = _rows(simulator)
+    assert any(r.split() == ["step40(a)", "157"] for r in rows), rows
+    _type(simulator, "step23")
+    rows = [r.split() for r in _rows(simulator)[:3]]
+    assert rows[0] == ["Find:", "step23"] and rows[1] == ["step23(a)", "89"] and not rows[2]
+    _key(simulator, "enter")
+    buf = simulator.get_terminal_buffer()
+    assert any(r.startswith("local function step23(a)") for r in _rows(simulator))
+    assert buf["cursor_x"] == len("local function ")
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)

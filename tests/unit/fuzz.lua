@@ -38,7 +38,7 @@ local EDIT_KEYS = { {"char","a"}, {"char","b"}, {"char"," "}, {"char","{"}, {"ch
   {"C-c"}, {"C-tab"}, {"C-home"}, {"C-end"}, {"esc"}, {"C-a"}, {"pgdn"}, {"pgup"}, {"C-j"}, {"A-insert"},
   {"A-k"}, {"A-t"}, {"A-left"}, {"A-right"}, {"f8"}, {"f9"}, {"char","("}, {"char",")"},
   {"char","\""}, {"char","'"}, {"A-v"}, {"C-S-f"}, {"char","\195\169"}, {"char","\195\169"},
-  {"C-l"}, {"C-f"}, {"C-g"}, {"A-]"} }
+  {"C-l"}, {"C-f"}, {"C-g"}, {"A-]"}, {"C-S-l"} }
 
 local VIEW_KEYS = { {"char","a"}, {"char","("}, {"char",")"}, {"char"," "}, {"char","\t"}, {"char","\""},
   {"enter"}, {"bksp"}, {"del"}, {"C-k"}, {"C-u"}, {"left"}, {"right"}, {"up"}, {"down"}, {"home"}, {"end"},

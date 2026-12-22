@@ -14,6 +14,9 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - Find (case, Lua pattern and whole-word options) with a match count, find
   next and previous, replace with a confirmation for each match or all at
   once, go to line, and back/forward through the places you jumped from
+- A list of the file's functions (Ctrl+Shift+L), opened on the one you are in.
+  Typing narrows it. Markdown headings, INI and YAML sections, Makefile targets
+  and CSS rules are listed the same way.
 - A syntax check for Lua (compiled, not run) and JSON, on Ctrl+T and after
   every save
 - Syntax colours for Lua, Python, C/C++, JavaScript/JSON, shell, Makefiles,
@@ -94,8 +97,9 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+Shift+F | Find in files under a folder (open files as they are in the editor); Enter opens a match at its line |
 | Ctrl+Shift+E | The find-in-files results again |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
+| Ctrl+Shift+L, Alt+F | List the functions (headings, sections, targets, rules); type to narrow, Enter goes there |
 | Alt+] | Jump to the matching bracket |
-| Alt+Left / Alt+Right | Back / forward through jumps (go to line, find, bracket, bookmarks, files) |
+| Alt+Left / Alt+Right | Back / forward through jumps (go to line, functions, find, bracket, bookmarks, files) |
 | Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |

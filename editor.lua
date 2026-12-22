@@ -13,6 +13,7 @@ local syntax = require("syntax")
 local fileio = require("fileio")
 local runner = require("runner")
 local Browser = require("browser")
+local outline = require("outline")
 
 local Editor = {}
 Editor.__index = Editor
@@ -2311,6 +2312,46 @@ end)
 bind("back", "A-left")
 bind("forward", "A-right")
 
+-- ── The function list ──
+
+-- The document's functions (headings, sections...), kept until it changes;
+-- nil when its language has none (outline.lua).
+function Editor:outline()
+    local d = self.doc
+    if d.readonly then return nil end
+    local o = d.outline
+    if not o or o.version ~= d.buf.version or o.lang ~= d.lang_key then
+        o = { version = d.buf.version, lang = d.lang_key }
+        self:syn_state(d.buf:count())      -- fills d.syn to the end
+        o.list = outline.list(d.lang_key, d.buf.lines, d.syn)
+        d.outline = o
+    end
+    return o.list
+end
+
+cmd("functions", "Functions (headings, sections)...", function(ed)
+    local d = ed.doc
+    if d.readonly then ed:message("This file is too big to list"); return end
+    local list = ed:outline()
+    if not list then ed:message("Nothing to list in " .. d.lang.name); return end
+    local noun = outline.NOUNS[d.lang_key]
+    if #list == 0 then ed:message("No " .. noun .. "s in this file"); return end
+    local items = {}
+    for i, it in ipairs(list) do
+        local label = string.rep("  ", math.min(it.level, 8)) .. it.label
+        if #label > 44 then label = label:sub(1, 42) .. ".." end      -- leave room for the line
+        items[i] = { label = label, key = it.name, right = tostring(it.y) }
+    end
+    local title = string.format("%d %s%s in %s", #list, noun, #list == 1 and "" or "s", ed:doc_name(d))
+    local i = ed.host.pick(title, items, { selected = outline.at(list, d.cy) or 1, filter = true })
+    if not i then return end
+    d.cy, d.cx = list[i].y, list[i].x
+    ed:clear_mark()
+    ed:scroll_to_cursor()
+    ed:place_cursor_row(ed.rows // 3)
+end, { ro = true })
+bind("functions", "C-S-l", "A-f")
+
 -- ── Syntax check ──
 -- Lua is compiled (load() does not run it); JSON goes through the host's
 -- decoder. Returns true, false + line + message, or nil (no checker). The
@@ -2937,7 +2978,7 @@ local SECTIONS = {
         "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "insert_code", "overwrite",
         "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
-        "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
+        "functions", "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
         "prev_bookmark" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
@@ -2965,6 +3006,7 @@ local TIPS = {
     "Alt+I bookmarks a line; Alt+Shift+Up/Down jump",
     "F8 records keys, F9 plays them back",
     "Alt+Left / Alt+Right: back and forward after jumps",
+    "Ctrl+Shift+L lists the functions; type to find one",
     "Ctrl+T checks Lua or JSON; saving checks too",
     "F5 saves and runs; the files come back after it",
 }
@@ -3015,7 +3057,7 @@ local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true
     match_bracket = true, top = true, bottom = true, next_bookmark = true,
     prev_bookmark = true, switch = true, next_file = true, prev_file = true,
     open = true, open_path = true, grep = true, grep_results = true, check = true,
-    run_error = true }
+    run_error = true, functions = true }
 
 function Editor:run(id)
     local c = CMDS[id]

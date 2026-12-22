@@ -769,7 +769,7 @@ local function pick(title, items, opts)
         for i, it in ipairs(items) do
             if f == "" then
                 vis[#vis + 1] = i
-            elseif not it.header and (it.label:lower():find(f, 1, true) or
+            elseif not it.header and ((it.key or it.label):lower():find(f, 1, true) or
                (it.right and it.right:lower():find(f, 1, true))) then
                 vis[#vis + 1] = i
             end
@@ -779,6 +779,8 @@ local function pick(title, items, opts)
 
     if opts.selected then sel = opts.selected end
     refilter()
+    -- a selection further down is shown with what is around it
+    if sel > list_rows then top = math.min(sel - list_rows // 2, #vis - list_rows + 1) end
 
     local function draw()
         draw_header(title)

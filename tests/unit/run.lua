@@ -1453,6 +1453,175 @@ test("find in files sees unsaved text", function()
     eq(ed.doc.path, "/p/main.lua"); eq(ed:selected_text(), "zebra")
 end)
 
+-- ── The function list ──
+
+local outline = require("outline")
+local function listed(key, text)
+    local l = {}
+    for s in (text .. "\n"):gmatch("(.-)\n") do l[#l + 1] = s end
+    local lang, st = syntax.get(key), { "" }
+    for y = 1, #l do st[y + 1] = syntax.next_state(key, lang, l[y], st[y]) end
+    local list = outline.list(key, l, st)
+    local out = {}
+    for i, it in ipairs(list) do
+        out[i] = string.rep(" ", it.level) .. it.label .. " " .. it.y .. "-" .. it.last
+        ok(l[it.y]:sub(it.x, it.x) ~= " ", it.label)
+    end
+    return out, list
+end
+
+test("functions: Lua", function()
+    lines(listed("lua", [==[
+local function a(x, y)
+    local b = function() return 1 end
+    if x then
+        function M.c:d(...)
+        end
+    end
+end
+
+M.e = function(
+    x)
+end
+local f = 1 -- function g()
+-- function h()
+--[[
+function i()
+]]
+local s = "function j()"
+local t = {
+    k = function(z) end,
+    ["l"] = function() end,
+}
+cmd("save", "Save file", function(ed)
+end)
+print("x, function(")
+x:gsub("a", 1)]==]),
+        { "a(x, y) 1-7", " b() 2-2", " M.c:d(...) 4-5", "M.e( .. 9-11", "k(z) 19-19", '["l"]() 20-20',
+          'cmd "save", "Save file" 22-23' })
+end)
+
+test("functions: C", function()
+    lines(listed("c", [==[
+#include <x.h>
+static int early(void);
+static int add(int a,
+               int b)
+{
+    if (a) { return foo(a); }
+#ifdef X
+    b++;
+out:
+    return a + b;
+}
+int table[] = { F(1), F(2) };
+int v = call(1);
+struct point {
+    int x;
+    void (*fn)(int);
+};
+struct point *p;
+typedef struct {
+    int y;
+} size_t2;
+static void __not_in_flash_func(fast)(int n) {
+}
+__attribute__((noinline)) void slow(void) {
+}
+/* int no(void) {
+} */
+class Foo : public Bar {
+public:
+    Foo(int a) : x(a) {}
+    int get() const { return x; }
+    int decl();
+};]==]),
+        { "add(int a, .. 3-11", "struct point 14-17", "typedef size_t2 19-21", "fast(int n) 22-23",
+          "slow(void) 24-25", "class Foo 28-33", " Foo(int a) 30-30", " get() 31-31" })
+end)
+
+test("functions: Python and JavaScript", function()
+    lines(listed("python", [==[
+class A(B):
+    """
+def no(): pass
+    """
+    def __init__(self, x):
+        pass
+
+    async def go(self): pass
+def f(a,
+      b):
+    def g(): pass
+    return 1
+x = 1]==]),
+        { "class A 1-8", " __init__(self, x) 5-7", " go(self) 8-8", "f(a, .. 9-12", " g() 11-11" })
+    lines(listed("js", [==[
+export default async function main(a) {
+  if (a) { b(); }
+  while (x) {
+  }
+}
+const f = (a, b) => a + b;
+let g = async x => {
+};
+const n = call(1);
+class A extends B {
+  constructor(x) {
+  }
+  static async get(y) {
+  }
+  this.z = 1;
+}
+var o = {
+  h: function (q) {
+  },
+};]==]),
+        { "main(a) 1-5", "f(a, b) 6-6", "g 7-8", "class A 10-16", " constructor(x) 11-12", " get(y) 13-14",
+          "h(q) 18-19" })
+end)
+
+test("functions: headings, sections, targets, rules, shell", function()
+    lines(listed("markdown", "Top\n===\ntext\n# A #\n## B\n```\n# no\n```\n### C\n# D"),
+        { "Top 1-3", "A 4-9", " B 5-9", "  C 9-9", "D 10-10" })
+    lines(listed("ini", "[one]\na=1\n; [no]\n[two]\nb=2"), { "one 1-3", "two 4-5" })
+    lines(listed("ini", "a: 1\nb:\n  c:\n    d: 1\ne:\n  f: 2"), { "b 2-4", " c 3-4", "e 5-6" })
+    lines(listed("make", "X := 1\nall: a.o\n\tcc\n.PHONY: all\n%.o: %.c\n\tcc"), { "all 2-4", "%.o 5-6" })
+    lines(listed("css", "a, b {\n  c: d;\n}\n@media x {\n  .e { f: g }\n}"),
+        { "a, b 1-3", "@media x 4-6", " .e 5-5" })
+    lines(listed("sh", "foo() {\n  bar\n}\nfunction baz {\n}\necho $(x)"), { "foo 1-3", "baz 4-5" })
+end)
+
+test("functions: the one a line is in", function()
+    local _, l = listed("lua", "\nfunction a()\n  local function b()\n  end\n  x()\nend\n\nx()\nfunction c() end")
+    local function name(y) local i = outline.at(l, y); return i and l[i].name end
+    eq(name(1), nil); eq(name(2), "a"); eq(name(4), "b"); eq(name(5), "a"); eq(name(6), "a")
+    eq(name(8), "b", "after them all: the last before it"); eq(name(9), "c")
+end)
+
+test("functions: the list opens at the cursor's, goes there, and back", function()
+    local seen
+    local ed = make("local function a()\nend\nlocal function b(x)\n  y()\nend\n", { pick = {
+        function(title, items, opts) seen = { title, items[2].label, items[2].right, items[2].key, opts.selected }; return 1 end,
+        function(_, items) return #items end } })
+    ed.doc.lang, ed.doc.lang_key = syntax.get("lua"), "lua"
+    ed.doc.cy = 4
+    ed:key("C-S-l")
+    lines(seen, { "2 functions in a.txt", "b(x)", "3", "b", 2 })
+    eq(ed.doc.cy, 1); eq(ed.doc.cx, 16)
+    ed:key("A-left"); eq(ed.doc.cy, 4)
+    ed:key("C-home"); ed:key("enter"); ed:type("function new() end")
+    ed:key("A-f")
+    eq(ed.doc.cy, 4, "seen after an edit")
+end)
+
+test("functions: says so when there are none", function()
+    local ed = make("hello\n")
+    ed:key("C-S-l"); eq(ed.msg, "Nothing to list in Text")
+    ed.doc.lang, ed.doc.lang_key = syntax.get("lua"), "lua"
+    ed:key("C-S-l"); eq(ed.msg, "No functions in this file")
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).
