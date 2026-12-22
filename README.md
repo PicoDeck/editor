@@ -17,6 +17,9 @@ ClockworkPi PicoCalc. It edits any file on the SD card (it has the
 - A list of the file's functions (Ctrl+Shift+L), opened on the one you are in.
   Typing narrows it. Markdown headings, INI and YAML sections, Makefile targets
   and CSS rules are listed the same way.
+- Go to definition (Ctrl+Shift+D): from a name to the function, variable or
+  parameter it stands for, in this file or another of the project, and from a
+  `require` or `#include` to the file. Alt+Left comes back.
 - A syntax check for Lua (compiled, not run) and JSON, on Ctrl+T and after
   every save
 - Syntax colours for Lua, Python, C/C++, JavaScript/JSON, shell, Makefiles,
@@ -98,8 +101,9 @@ Shift+Up/Down are **PgUp/PgDn**, and Shift+Enter is **Insert**.
 | Ctrl+Shift+E | The find-in-files results again |
 | Ctrl+L | Go to line (`120`, `120:8`, `-1` for the last line, `50%`) |
 | Ctrl+Shift+L, Alt+F | List the functions (headings, sections, targets, rules); type to narrow, Enter goes there |
+| Ctrl+Shift+D, Alt+O | Go to the definition of the name at the cursor, or the file a `require` or `#include` names |
 | Alt+] | Jump to the matching bracket |
-| Alt+Left / Alt+Right | Back / forward through jumps (go to line, functions, find, bracket, bookmarks, files) |
+| Alt+Left / Alt+Right | Back / forward through jumps (go to line, functions, definitions, find, bracket, bookmarks, files) |
 | Ctrl+T | Check Lua or JSON syntax and go to the error (saving checks too) |
 | Alt+I | Bookmark the line (bookmarks move with the text) |
 | Alt+Shift+Down / Up | Next / previous bookmark |

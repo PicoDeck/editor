@@ -486,3 +486,27 @@ def test_the_function_list_opens_on_the_current_one_and_narrows(simulator):
     assert buf["cursor_x"] == len("local function ")
     _quit(simulator)
     simulator.wait_for_exit(timeout=10)
+
+
+# ── Go to definition (Ctrl+Shift+D) ──────────────────────────────────────────
+
+def test_go_to_definition_opens_the_module_and_comes_back(simulator):
+    _write(simulator, "data/game/app.json", '{"id": "dev.game", "name": "Game"}')
+    _write(simulator, "data/game/lib/util.lua", "local M = {}\n\nfunction M.clamp(v)\nend\nreturn M\n")
+    _write(simulator, "data/game/main.lua", 'local util = require("lib.util")\nutil.clamp(1)\n')
+    stage(simulator)
+    simulator.launch_app(APP, file="/data/game/main.lua")
+    time.sleep(0.8)
+    _ctrl(simulator, "l")
+    _type(simulator, "2:6\n")
+    _ctrl(simulator, "d", shift=True)
+    time.sleep(0.4)
+    buf = simulator.get_terminal_buffer()
+    assert _rows(simulator)[2].startswith("function M.clamp(v)")
+    assert (buf["cursor_x"], buf["cursor_y"]) == (len("function M."), 2)
+    _ctrl(simulator, "e")                 # the open files: both are there
+    rows = _rows(simulator)
+    assert any("main.lua" in r for r in rows) and any("util.lua" in r for r in rows), rows
+    _key(simulator, "esc")
+    _quit(simulator)
+    simulator.wait_for_exit(timeout=10)

@@ -1622,6 +1622,150 @@ test("functions: says so when there are none", function()
     ed:key("C-S-l"); eq(ed.msg, "No functions in this file")
 end)
 
+-- ── Go to definition ──
+
+-- Open files[1]'s path, put the cursor on the "|" in its text, go, and give
+-- "file:line:the text from the cursor on" (or the message, when it stayed).
+local function defines(files, path, script)
+    local text = files[path]
+    local before = text:match("^(.-)|")
+    files[path] = text:gsub("|", "", 1)
+    files["/data/editor/x"] = ""
+    local ed = make(nil, script, files)
+    ed:open_path(path)
+    local d = ed.doc
+    d.cy = select(2, before:gsub("\n", "")) + 1
+    d.cx = #before:match("[^\n]*$") + 1
+    local y, x = d.cy, d.cx
+    ed.msg = nil
+    ed:key("C-S-d")
+    if ed.doc == d and d.cy == y and d.cx == x then return ed.msg, ed end
+    return ed.doc.path:match("[^/]*$") .. ":" .. ed.doc.cy .. ":" ..
+        ed.doc.buf:line(ed.doc.cy):sub(ed.doc.cx), ed
+end
+local function lua_def(text, script) return (defines({ ["/t/m.lua"] = text }, "/t/m.lua", script)) end
+
+test("definition: Lua locals and parameters, as the scope has them", function()
+    eq(lua_def("local a = 1\nlocal a = 2\nprint(|a)"), "m.lua:2:a = 2")
+    eq(lua_def("local a = 1\nif x then\n  local a = 2\nend\nprint(|a)"), "m.lua:1:a = 1")
+    eq(lua_def("local a = 1\nfunction f(b, a)\n  return a|\nend"), "m.lua:2:a)")
+    eq(lua_def("local a = 1\nfunction f(a)\nend\nprint(a|)"), "m.lua:1:a = 1")
+    eq(lua_def("for i, v in ipairs(t) do\n  print(|v)\nend"), "m.lua:1:v in ipairs(t) do")
+    eq(lua_def("for i = 1, 3 do\n  print(|i)\nend"), "m.lua:1:i = 1, 3 do")
+    eq(lua_def("local a = 1\nlocal a = |a + 1"), "m.lua:1:a = 1")
+    eq(lua_def("local x <const>, y = 1, 2\nprint(|y)"), "m.lua:1:y = 1, 2")
+    eq(lua_def("local function f(n)\n  return |f(n - 1)\nend"), "m.lua:1:f(n)")
+    eq(lua_def("t.each(function(k) return |k end)"), "m.lua:1:k) return k end)")
+    eq(lua_def("local |a = 1"), "a is defined here")
+    eq(lua_def("local n = 1\n-- see |n"), "m.lua:1:n = 1")
+end)
+
+test("definition: Lua functions and fields of this file", function()
+    eq(lua_def("function go()\nend\n|go()"), "m.lua:1:go()")
+    eq(lua_def("local M = {}\nfunction M.go()\nend\nM.|go()"), "m.lua:2:go()")
+    eq(lua_def("function A:go()\nend\nfunction B:go()\nend\nfunction B:x()\n  self:|go()\nend"), "m.lua:3:go()")
+    eq(lua_def("local M = {}\nM.SIZE = 3\nprint(M.|SIZE)"), "m.lua:2:SIZE = 3")
+    eq(lua_def("--[[\nfunction go()\n]]\nlocal s = 'function go()'\nM.go = function()\nend\nq.|go()"), "m.lua:5:go = function()")
+    eq(lua_def("function M.|go()\nend"), "go is defined here")
+    local seen
+    eq(lua_def("function A:go()\nend\nfunction B:go(x)\nend\nq:|go()", { pick = { function(title, items)
+        seen = { title, items[1].label, items[2].label, items[2].right }
+        return 2
+    end } }), "m.lua:3:go(x)")
+    lines(seen, { "2 definitions of go", "A:go()", "B:go(x)", "m.lua:3" })
+end)
+
+test("definition: what is not there says why", function()
+    eq(lua_def("|print(1)"), "print is built in")
+    eq(lua_def("string.|format('x')"), "string.format is built in")
+    eq(lua_def("local pc = picocalc\nlocal fs, sys = pc.fs, pc.sys\nsys.|sleep(1)"), "picocalc.sys.sleep is built in")
+    eq(lua_def("|nothing()"), "No definition of nothing found")
+    eq(lua_def("|local x"), "local is part of Lua")
+    eq(lua_def("x = |  + 1"), "No name at the cursor")
+    eq(lua_def("require('|gone')"), "No file for gone")
+    eq((defines({ ["/t/a.txt"] = "|word" }, "/t/a.txt")), "No definitions in Text")
+end)
+
+local function game(main)
+    return { ["/p/app.json"] = "{}", ["/p/main.lua"] = main,
+        ["/p/lib/util.lua"] = "local M = {}\nM.MAX = 4\nfunction M.clamp(v)\nend\nreturn M\n",
+        ["/p/player.lua"] = "local Player = {}\nfunction Player.new()\nend\nfunction Player:clamp()\nend\nreturn Player\n",
+        ["/p/other.txt"] = "function hidden()", ["/system/lib/ui.lua"] = "local M = {}\nfunction M.box()\nend\nreturn M\n" }
+end
+
+test("definition: through require to the module's file", function()
+    local function at(main) return (defines(game(main), "/p/main.lua")) end
+    eq(at("local util = require('|lib.util')"), "util.lua:1:local M = {}")
+    eq(at("local util = require('lib.util')\nutil.|clamp(1)"), "util.lua:3:clamp(v)")
+    eq(at("local util = require('lib.util')\nprint(util.|MAX)"), "util.lua:2:MAX = 4")
+    eq(at("local a, util = f(1, 2), require('lib.util')\nutil.|clamp(1)"), "util.lua:3:clamp(v)")
+    eq(at("local P = require('player')\nlocal p = P.new()\nfunction f()\n  p:|clamp()\nend"), "player.lua:4:clamp()")
+    eq(at("local ui = require('ui')\nui.|box()"), "ui.lua:2:box()")
+end)
+
+test("definition: anywhere in the project, and back", function()
+    local got, ed = defines(game("local x = 1\nthing.player:|new()"), "/p/main.lua")
+    eq(got, "player.lua:2:new()")
+    ed:key("A-left")
+    eq(ed.doc.path, "/p/main.lua"); eq(ed.doc.cy, 2)
+    eq((defines(game("|hidden()"), "/p/main.lua")), "No definition of hidden found", "not another language's files")
+end)
+
+test("definition: another file's locals are its own; a string's methods built in", function()
+    local function at(main, more)
+        local files = game(main)
+        files["/p/z.lua"] = more
+        return (defines(files, "/p/main.lua"))
+    end
+    local z = "local n, sub = 1, 2\nn = n + 1\nlocal function step()\n  n = n - 1\nend\nfunction Z.find(s) end\ncount = 1\n" ..
+        "local t = {\n  size = 4,\n}\nfunction Buffer:put()\nend\nfunction Other:put()\nend\n"
+    eq(at("print(|n)", z), "No definition of n found")
+    eq(at("|step()", z), "No definition of step found")
+    eq(at("print(|count)", z), "z.lua:7:count = 1")
+    eq(at("print(t.|size)", z), "z.lua:9:size = 4,")
+    eq(at("s:|find('x')", z), "string.find is built in")
+    eq(at("s:|find('x')", z .. "function Grid:find(x)\nend\n"), "z.lua:15:find(x)")
+    eq(at("d.buf:|put()", z), "z.lua:11:put()")
+end)
+
+test("definition: an open file is read as it is in the editor", function()
+    local files = game("thing:fresh()")
+    files["/data/editor/x"] = ""
+    local ed = make(nil, nil, files)
+    ed:open_path("/p/player.lua"); ed:type("function Player:fresh() end "); ed:open_path("/p/main.lua")
+    ed.doc.cx = 8
+    ed:key("A-o")
+    eq(ed.doc.path, "/p/player.lua"); eq(ed.doc.cx, 17)
+end)
+
+test("definition: C", function()
+    local h = "#define LIMIT 10\ntypedef struct {\n  int a;\n} point_t;\nenum { RED,\n  GREEN,\n};\nint sum(int a, int b);\n"
+    local c = "#include \"x.h\"\nstatic int count = 0;\nint sum(int a, int b) {\n  int total = a + b;\n  return total;\n}\n"
+    local function at(tail) return (defines({ ["/c/x.h"] = h, ["/c/a.c"] = c .. tail }, "/c/a.c")) end
+    eq(at("int z = |sum(1, 2);"), "a.c:3:sum(int a, int b) {")
+    eq(at("int z = |LIMIT;"), "x.h:1:LIMIT 10")
+    eq(at("|point_t p;"), "x.h:4:point_t;")
+    eq(at("int z = |GREEN;"), "x.h:6:GREEN,")
+    eq(at("void f(void) {\n  |count++;\n}"), "a.c:2:count = 0;")
+    eq(at("int w(void) {\n  if (z &&\n      |sum(1, 2) > 3) {\n  }\n}"), "a.c:3:sum(int a, int b) {")
+    eq((defines({ ["/c/x.h"] = h, ["/c/a.c"] = "#include \"|x.h\"\n" }, "/c/a.c")), "x.h:1:#define LIMIT 10")
+    eq((defines({ ["/c/a.c"] = c:gsub("return total", "return |total") }, "/c/a.c")), "a.c:4:total = a + b;")
+    eq((defines({ ["/c/a.c"] = c:gsub("a %+ b", "a + |b") }, "/c/a.c")), "a.c:3:b) {")
+end)
+
+test("definition: Python and JavaScript", function()
+    local py = "import helpers\nclass A:\n  def go(self, n):\n    m = n\n    self.go(m)\n"
+    local function at(text) return (defines({ ["/y/helpers.py"] = "def aid():\n  pass\n", ["/y/a.py"] = text }, "/y/a.py")) end
+    eq(at((py:gsub("self%.go", "self.|go"))), "a.py:3:go(self, n):")
+    eq(at((py:gsub("%(m%)", "(|m)"))), "a.py:4:m = n")
+    eq(at((py:gsub("= n", "= |n"))), "a.py:3:n):")
+    eq(at(py .. "helpers.|aid()"), "helpers.py:1:aid():")
+    eq(at("import |helpers"), "helpers.py:1:def aid():")
+    local js = { ["/j/b.js"] = "export function aid() {\n}\n", ["/j/a.js"] = "import { aid } from './|b';\n" }
+    eq((defines(js, "/j/a.js")), "b.js:1:export function aid() {")
+    eq((defines({ ["/j/a.js"] = "const f = (q) => {\n  let z = q;\n  return |z;\n};" }, "/j/a.js")), "a.js:2:z = q;")
+end)
+
 -- Every bound key is one the device's keyboard can send (main.lua's
 -- translate): no Shift+Up/Down (those are PgUp/PgDn), no Shift with a
 -- symbol (the symbol itself comes), no F10 (the menu).

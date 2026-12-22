@@ -108,6 +108,7 @@ function H.memfs(files)
         fs.files[a] = nil
         return true
     end
+    function fs.readFile(p) return fs.files[p] end
     function fs.deleteRecursive(p)
         for _, t in ipairs({ fs.files, fs.dirs }) do
             for f in pairs(t) do if f == p or f:sub(1, #p + 1) == p .. "/" then t[f] = nil end end

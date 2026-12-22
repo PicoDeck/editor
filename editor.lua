@@ -14,6 +14,7 @@ local fileio = require("fileio")
 local runner = require("runner")
 local Browser = require("browser")
 local outline = require("outline")
+local definition = require("definition")
 
 local Editor = {}
 Editor.__index = Editor
@@ -2352,6 +2353,9 @@ cmd("functions", "Functions (headings, sections)...", function(ed)
 end, { ro = true })
 bind("functions", "C-S-l", "A-f")
 
+cmd("definition", "Go to definition", function(ed) definition.go(ed) end, { ro = true })
+bind("definition", "C-S-d", "A-o")
+
 -- ── Syntax check ──
 -- Lua is compiled (load() does not run it); JSON goes through the host's
 -- decoder. Returns true, false + line + message, or nil (no checker). The
@@ -2978,7 +2982,7 @@ local SECTIONS = {
         "tabs_to_spaces", "spaces_to_tabs", "complete", "insert_date", "insert_code", "overwrite",
         "macro_record", "macro_play" } },
     { "Search", { "find", "find_next", "find_prev", "replace", "grep", "grep_results", "clear_search",
-        "functions", "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
+        "functions", "definition", "goto", "back", "forward", "match_bracket", "bookmark", "next_bookmark",
         "prev_bookmark" } },
     { "View and settings", { "toggle_wrap", "toggle_numbers", "font",
         "toggle_syntax", "language", "toggle_whitespace", "toggle_hl_line",
@@ -3007,6 +3011,8 @@ local TIPS = {
     "F8 records keys, F9 plays them back",
     "Alt+Left / Alt+Right: back and forward after jumps",
     "Ctrl+Shift+L lists the functions; type to find one",
+    "Ctrl+Shift+D goes where the name at the cursor is",
+    "defined; on a require, to that file. Alt+Left: back",
     "Ctrl+T checks Lua or JSON; saving checks too",
     "F5 saves and runs; the files come back after it",
 }
@@ -3057,7 +3063,7 @@ local JUMPS = { ["goto"] = true, find = true, find_next = true, find_prev = true
     match_bracket = true, top = true, bottom = true, next_bookmark = true,
     prev_bookmark = true, switch = true, next_file = true, prev_file = true,
     open = true, open_path = true, grep = true, grep_results = true, check = true,
-    run_error = true, functions = true }
+    run_error = true, functions = true, definition = true }
 
 function Editor:run(id)
     local c = CMDS[id]

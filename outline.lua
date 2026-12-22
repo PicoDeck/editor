@@ -126,6 +126,9 @@ function FIND.c(line, ctx, y)
             -- __not_in_flash_func(name)(int a)
             local ix, inner, iargs = match(line, "^%(%s*()([%a_][%w_]*)%s*%)%s*()%(", args)
             if ix then x, name, args = ix, inner, iargs end
+            -- further in, a call can come before a "{" too: if (a &&\n b(c) > d) {
+            local rest = first > 1 and match(line, "^%b()(.*)$", args)
+            if rest and not find(rest, "^[%w_%s]*[:{]") and not find(rest, "^[%w_%s]*$") then return end
             if opens(ctx, y, args) then return x, name, args end
             return
         end
@@ -266,6 +269,33 @@ function M.list(key, lines, states)
     end
     pop(-1, count + 1)
     return list
+end
+
+-- The items called word (the last part of their name), without going through
+-- the rest: { y, x, name, label }, x being where the word itself is.
+function M.find(key, lines, word)
+    local finder = FIND[key]
+    local out = {}
+    if not finder then return out end
+    local lang = syntax.get(key)
+    local ctx = { lines = lines, lang = lang, inside = true }
+    for y, text in ipairs(lines) do
+        if find(text, word, 1, true) then
+            local x, name, args = finder(text, ctx, y)
+            if x and match(name, "([%w_$]+)$") == word and M.is_code(key, lines, y, x) then
+                out[#out + 1] = { y = y, x = find(text, name, 1, true) and x + #name - #word or x,
+                                  name = name, label = name .. (args and match(text, "^%b()", args) or "") }
+            end
+        end
+    end
+    return out
+end
+
+-- Is line y, column x code: not in a comment or a string?
+function M.is_code(key, lines, y, x)
+    local lang, st = syntax.get(key), ""
+    for i = 1, y - 1 do st = syntax.next_state(key, lang, lines[i], st) end
+    return st == "" and not quoted(lang, lines[y], x)
 end
 
 -- The index of the item line y is in, the innermost; else the last one
