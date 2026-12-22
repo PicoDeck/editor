@@ -771,6 +771,8 @@ local function pick(title, items, opts)
         for i, it in ipairs(items) do
             if f == "" then
                 vis[#vis + 1] = i
+            elseif opts.starts then
+                if it.label:lower():sub(1, #f) == f then vis[#vis + 1] = i end
             elseif not it.header and ((it.key or it.label):lower():find(f, 1, true) or
                (it.right and it.right:lower():find(f, 1, true))) then
                 vis[#vis + 1] = i

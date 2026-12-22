@@ -2020,7 +2020,7 @@ cmd("complete", "Complete word", function(ed)
                 items[#items + 1] = { label = m.name, right = m.what }
             end
         end
-        local i = #items == 1 and 1 or #items > 1 and ed.host.pick(chain .. ".", items, { filter = true })
+        local i = #items == 1 and 1 or #items > 1 and ed.host.pick(chain .. ".", items, { filter = true, starts = true })
         if #items > 0 then
             if i then
                 buf:seal()

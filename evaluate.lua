@@ -40,9 +40,35 @@ local function keep_libs()
     end
 end
 
+-- picocalc as a program here sees it: the constants are the real ones and
+-- given is what works; any other function says so once it is called, so that
+-- "local fs = picocalc.fs" does no harm.
+local function stand_in(api, given)
+    local out = {}
+    for module, t in next, api do
+        if type(t) == "table" then
+            local m = {}
+            for k, v in next, t do
+                if type(v) == "function" then
+                    local name = "picocalc." .. tostring(module) .. "." .. tostring(k)
+                    m[k] = function() error(name .. " needs a real run: F5", 2) end
+                elseif type(v) ~= "table" and type(v) ~= "userdata" then
+                    m[k] = v
+                end
+            end
+            out[module] = m
+        end
+    end
+    for module, t in next, given do
+        out[module] = out[module] or {}
+        for k, v in next, t do out[module][k] = v end
+    end
+    return out
+end
+
 -- Run text; name is what errors call it, out(line) gets each printed line.
 -- opts: stop() true ends it, modules(name) -> text, chunk name for require,
--- now() the time in ms. Returns ok, and the values returned or the error.
+-- now() the time in ms, api the real picocalc. Returns ok, and the values returned or the error.
 function M.eval(text, name, out, opts)
     local env = {}
     for _, k in ipairs(BASE) do env[k] = _G[k] end
@@ -86,11 +112,10 @@ function M.eval(text, name, out, opts)
         return loaded[module]
     end
     local now = opts.now or function() return 0 end
-    env.picocalc = setmetatable({
-        sys = setmetatable({ getTimeMs = now, getTimeUs = function() return now() * 1000 end, log = print },
-            { __index = function(_, k) error("picocalc.sys." .. tostring(k) .. " needs a real run: F5", 2) end }),
+    env.picocalc = stand_in(opts.api or {}, {
+        sys = { getTimeMs = now, getTimeUs = function() return now() * 1000 end, log = print },
         repl = { print = print, clear = function() end },
-    }, { __index = function(_, k) error("picocalc." .. tostring(k) .. " needs a real run: F5", 2) end })
+    })
 
     local f, err = load(text, name, "t", env)
     if not f then return false, err end
@@ -210,7 +235,7 @@ function M.run(ed)
     local n = 0
     if host.progress then host.progress("Running", 0, 1) end
     local ok, got = M.eval(text, chunk(d.path, ed:doc_name(d)), function(line) view:add(line) end, {
-        modules = modules, now = host.now,
+        modules = modules, now = host.now, api = (host.globals or _G).picocalc,
         stop = host.progress and function()
             n = n + 1
             return n % 16 == 0 and host.progress("Running (Esc stops)", 0, 1)

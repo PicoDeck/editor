@@ -1931,6 +1931,7 @@ local function here(text, before, files)
         for i, r in ipairs(v.rows) do seen[i] = r.text end
         return { v.error_at and "enter" or "esc" }
     end } }, files)
+    ed.host.globals = { picocalc = { fs = { delete = print, SEEK = 2 }, sys = { exit = print, getTimeMs = print } } }
     ed:open_path("/p/main.lua")
     if before then before(ed) end
     ed:key("C-S-p")
@@ -1967,9 +1968,11 @@ test("run here: reads the editor's text, writes nothing", function()
 end)
 
 test("run here: the editor is out of its reach", function()
+    local seen
     lines(here("print(x, Editor)\nx = 1\nprint(_G.x, load('return x')())"), { "nil     nil", "1       1" })
     eq(rawget(_G, "x"), nil)
-    ok(here("picocalc.fs.delete('/p/main.lua')")[1]:find("picocalc.fs needs a real run: F5", 1, true))
+    seen = here("local fs = picocalc.fs\nprint(fs.SEEK, picocalc.sys.getTimeMs() > 0)\nfs.delete('/p/main.lua')")
+    eq(seen[1], "2       true"); eq(seen[2], "main.lua:3: picocalc.fs.delete needs a real run: F5")
     ok(here("picocalc.sys.exit()")[1]:find("picocalc.sys.exit needs a real run", 1, true))
     lines(here("print(io, os, debug, package)"), { "nil     nil     nil     nil" })
     local len = string.len
